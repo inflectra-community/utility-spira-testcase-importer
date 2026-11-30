@@ -5,9 +5,21 @@
 - **SpiraProvisioner integration** — exports unmatched columns + missing list values as a SpiraProvisioner JSON file (with list-vs-text inference via variability scoring). Available in the Excel mapping-review step.
 - **Zephyr Scale bundle import** — `src/parser/zephyr-bundle.ts` parses a bundle directory (`testcases/*.json`, inline attachments, `testcycle/*.json`) and maps directly to the import pipeline. Auto-detected when `SOURCE_PATH` is a directory containing `testcases/`.
 - **Zephyr Test Set creation with ordering** — the bundle's test cycle becomes a Spira Test Set: folder hierarchy built, members added, `Position` set to preserve cycle order. Execution history intentionally excluded.
+- **Multi-project Zephyr exports** — nested layout (one folder per project, `raw/testcases` + `raw/testruns`); one Test Set per cycle; cross-project members saved to a link plan and linked by `[Source: KEY]` once the other project is imported.
+- **Direct provisioning ("Apply to Spira now")** — creates text fields (free slot, fresh-read check, rollback), custom lists, list values and components. Select/Multi-select fields are a manual admin step because Spira's API doesn't store a field's list binding. Refuses on shared templates unless confirmed.
+- **Template health guard** — imports and Apply refuse to run when a custom field has an invalid slot or a missing list, which would stop Spira opening any test case.
+- **Per-field type choice** — Free text / Select / Multi-select per Zephyr field; a different type from the existing field creates a replacement field, remembered per product.
+- **Priority/status choice** — unmatched Zephyr values (e.g. "Must Have") get a dropdown of template values or "Leave blank" in the web UI.
 - **Web UI (Zephyr + Excel)** — Express server (`src/web/`) + single-page front end for settings, source selection/upload, plan review, and live (SSE) import progress. Both import paths work: Zephyr bundles (plan review + ordered Test Set) and Excel (worksheet selection → mapping review with editable value dropdowns and LLM feedback → validation plan). The Excel mapping stage is shared with the CLI via `src/core/excel-mapping.ts`.
 
 ## Planned Features (Next Iterations)
+
+### 0. Zephyr import follow-ups
+**Priority:** High (first is a real risk)
+
+- **Duplicate detection on re-import.** Importing the same bundle into the same product twice creates a second copy of every test case and Test Set. Check for an existing `[Source: KEY]` before creating, and warn or skip.
+- **API rate limiting / backoff** for large exports.
+- **Priority/status choice in the CLI** (the web UI has it; the CLI leaves unmatched values blank).
 
 ### A. Web UI polish (follow-ups)
 **Priority:** Low
@@ -94,7 +106,7 @@ Parse Robot Framework test suites and create matching test cases in Spira, extra
 ### G. First-party Zephyr Scale Extractor
 **Priority:** TBD (future)
 
-Build our own Zephyr Scale → bundle extractor (connects to Jira + Zephyr Scale, produces the bundle format this tool consumes). The motivating gap: a customer's own extractor (e.g. Dr. Oetker's — which we can't modify, they own it) omits field *type* information, so when we provision new custom properties we have to **guess** list-vs-text from the handful of values present in the export. On small samples that guess is often wrong (a real drop-down with 2–3 values looks like free text).
+Build our own Zephyr Scale → bundle extractor (connects to Jira + Zephyr Scale, produces the bundle format this tool consumes). The motivating gap: a customer's own extractor (which we can't modify, they own it) omits field *type* information, so when we provision new custom properties we have to **guess** list-vs-text from the handful of values present in the export. On small samples that guess is often wrong (a real drop-down with 2–3 values looks like free text).
 
 A first-party extractor would capture the Zephyr field definitions directly:
 - Record each custom field's Zephyr type (e.g. single-select / multi-select / text / date) in the bundle.

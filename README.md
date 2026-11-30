@@ -104,26 +104,72 @@ The tool auto-detects the source format based on what you point it at:
 #### Zephyr Scale Bundle (directory) — Direct Structural Mapping
 
 1. Authenticates against your Spira instance
-2. Fetches template metadata
-3. Parses all `testcases/*.json` files from the bundle
-4. Resolves Zephyr field names (priority, status, component, custom properties) to Spira IDs via fuzzy matching. In the web UI, a priority or status the template doesn't have (e.g. "Must Have") gets a dropdown: pick a Spira value for it or leave it blank. The CLI leaves it blank and warns.
+2. Fetches template metadata and **refuses to continue if the template has a broken custom field** (see [Template health](#template-health))
+3. Parses the bundle's test cases and test cycles
+4. Resolves Zephyr values (priority, status, component, custom fields) to Spira IDs
 5. Validates and shows a summary for approval
 6. Imports test cases, test steps, and folders
 7. Uploads inline image attachments
-8. Creates a **Test Set** from the bundle's test cycle, with members in their original execution order
+8. Creates one **Test Set** per test cycle, with members in their original execution order
+9. Links Test Set members that belong to another project once that project has been imported (see [Link plan](#link-plan))
 
 No heuristics or LLM needed — the Zephyr JSON is already structured.
 
 ```bash
-# Point at a Zephyr bundle directory
+# Point at a Zephyr bundle directory (for a multi-project export, one project folder)
 node --env-file=.env dist/cli.js --source-file ./input/my-zephyr-bundle
 ```
 
-A valid Zephyr bundle is a directory containing a `testcases/` subdirectory with `.json` files.
+**Bundle layouts.** Two layouts are recognised:
+- *Flat* (single project): `testcases/*.json`, optional `testcycle/*.json` and `attachments/`.
+- *Nested / multi-project*: one folder per project, each with `raw/testcases/` and `raw/testruns/`. Each project folder is a separate import. The web UI lists them individually.
 
-**Field resolution (fuzzy matching):** Zephyr values are matched to Spira template values through a cascading strategy — exact match, then "target contains source" (e.g. `High` → `2 - High`), then "source contains target" and suffix stripping (e.g. `Country Code` → `Country`). Unresolved values are reported as warnings and skipped, not failed.
+Execution history (test runs/results) is **not** imported.
 
-**Test Sets:** If the bundle includes a `testcycle/*.json` file, the importer creates a Spira Test Set named after the cycle, builds its folder hierarchy, adds the member test cases, and sets their `Position` to preserve the cycle's order. Execution history (test runs/results) is **not** imported.
+##### Value resolution
+
+- **Priority, status, component** are matched by name: exact, then "target contains source" (`High` → `2 - High`), then suffix stripping.
+- **Custom field names** are matched the same way (`Country Code` → `Country`).
+- **List values** are matched strictly: only case and spacing are ignored (`ME21n` = `ME21N`, `FB03/ VL03N` = `FB03/VL03N`), plus a numeric prefix like `2 - `. So `VL02N` never matches `VL02`. Spellings that differ only that way are merged into one list entry when provisioning, and near-duplicates already in a Spira list are reported.
+- **Multi-values**: only commas split a value into several (`DE, HU`). Slashes are kept because SAP transaction codes like `/SCWM/MON` contain them.
+- **Empty values** are skipped, so the field stays unset in Spira.
+- **Unmatched priority or status** (e.g. `Must Have` when the template only has `1 - Critical` … `4 - Low`): the web UI shows a dropdown per value to pick a Spira value or leave it blank. The CLI leaves it blank and warns. The importer can't create priorities or statuses; an admin adds them to the template, then you parse again.
+
+##### Custom field types ("Import as")
+
+The web UI lists every Zephyr custom field with an **Import as** choice: *Free text*, *Select* or *Multi-select*.
+
+- **Field not in Spira yet**: *Auto* picks a type from the data; you can override it.
+- **Field exists with a different type**: Spira can't change a field's type, so choosing another type creates a **replacement field** named `<name> (Text|Select|Multi-Select)` next to the existing one. The UI warns that the product will then have two similar fields. The choice is saved per product in `data/field-redirects/` and used by later parses and CLI runs. If the choice changes after you parse, the import is refused until you parse again.
+
+##### Provisioning ("Apply to Spira now")
+
+When the bundle needs things the template lacks, the web UI can add them directly:
+
+| Template change | Done by the tool? |
+|---|---|
+| Missing values in an existing list | Yes |
+| New custom list (or reuse of an existing list with the same name) | Yes |
+| New **text** custom field | Yes — created in a free field slot (1–30), then checked with a fresh read and deleted again if Spira stored it wrong |
+| New **Select / Multi-select** field | **No — manual step.** Spira's API accepts a list binding but doesn't store it, which leaves a broken field. The tool creates the list and tells you which field to create in *Administration → Custom Properties*, with a link |
+| Missing components | Yes |
+| Missing priorities / statuses | No — see above |
+
+If other products share the template, Apply stops and lists them; it only continues if you confirm. Alternatively, **Download structure file** exports the changes as a SpiraProvisioner file to apply yourself.
+
+##### Template health
+
+A custom field with a slot outside 1–30, or a Select/Multi-select field with no list attached, makes Spira unable to open *any* test case in the product. Imports (web and CLI) and Apply check for this first and refuse to run, naming the broken fields.
+
+##### Link plan
+
+A test cycle can include test cases from another project (e.g. project B's cycle uses some of project A's cases). Those members are saved to `data/link-plans/product-<id>.json` and linked automatically, by the `[Source: KEY]` tag in each test case's description, after a later import brings those test cases in. Import the projects in any order; the plan resolves as soon as both sides exist.
+
+##### Known limitations
+
+- **Re-importing the same bundle into the same product creates duplicates.** There is no duplicate check yet.
+- The CLI has no priority/status dropdown (unmatched values are left blank).
+- No API rate limiting; very large exports may need to be split.
 
 ### 5. CLI Options
 
@@ -171,12 +217,22 @@ npm run web        # serves http://localhost:4321
 The UI covers:
 
 - **Settings** — Spira connection + LLM provider, saved locally to `data/settings.json` (gitignored; treat it like a `.env`). Includes a "Test Connection" button.
-- **Import (Zephyr bundle)** — pick or upload a bundle, parse and validate, review the plan (test cases + the ordered Test Set). When the bundle references custom properties or list values the template lacks, export a **SpiraProvisioner** structure file to add them. Then dry-run or import with a live progress stream.
+- **Import (Zephyr bundle)** — pick or upload a bundle (each project of a multi-project export is listed separately), parse and validate, and review the plan: test cases, one ordered Test Set per cycle, how each Zephyr field maps, and any priority/status values to choose. Choose how each custom field is imported (**Import as**), then **Apply to Spira now** to add missing fields, lists, values and components, or download a **SpiraProvisioner** file instead. Then dry-run or import with a live progress stream. See the [Zephyr section](#zephyr-scale-bundle-directory--direct-structural-mapping) for what each step does.
 - **Import (Excel)** — pick or upload an `.xlsx`, choose the worksheet, review the heuristic/LLM mapping (with editable value dropdowns and an "adjust with feedback" option). When columns or values aren't in the template yet, export a **SpiraProvisioner** structure file to add them. Accept the mapping, review the validation plan, then dry-run or import. After a dry-run, "Import to Spira" is offered as the next step.
 
 The server is a thin layer over the same pipeline modules the CLI uses — the Excel mapping stage in particular is shared with the CLI via `src/core/excel-mapping.ts`, so the two never diverge. Set `WEB_PORT` to change the port (default `4321`).
 
 The server loads a local `.env` on startup (for AWS keys etc.) and is launched with Node's `--use-system-ca` so it trusts your OS certificate store — needed behind TLS-intercepting antivirus or corporate proxies (otherwise Bedrock LLM calls fail certificate verification and Excel mapping silently falls back to heuristics-only). Requires Node 22+ for `--use-system-ca`.
+
+If port 4321 is already in use (often an older copy of the server still running), the server exits with a message saying so instead of starting. Stop the old one first, otherwise the browser keeps talking to the old build.
+
+**Local data files** (all gitignored, under `data/`):
+
+| File | Contents |
+|---|---|
+| `settings.json` | Spira connection and LLM settings from the Settings tab |
+| `field-redirects/product-<id>.json` | Your "Import as" choices that created replacement fields |
+| `link-plans/product-<id>.json` | Test Set members waiting for another project's test cases |
 
 > For a quick dev loop without a build step: `npm run web:dev` (runs the TypeScript entry directly via `tsx`).
 

@@ -70,6 +70,27 @@ The Spira API uses different value fields depending on the custom property type:
 
 **Important:** Single-select List (type 6) uses `IntegerValue`, NOT `IntegerListValue`. The API silently accepts `IntegerListValue` for type 6 but does not persist the value.
 
+**Empty values:** a list value ID must be a positive integer. `Number("")` is `0`, and Spira stores `IntegerListValue: [0]` without complaint, leaving a value that isn't in the list. The serializer drops anything that isn't a positive integer, and the Zephyr resolver skips empty source values before that.
+
+## Template Write Endpoints (provisioning)
+
+"Apply to Spira now" writes to the template with these endpoints (see `src/spira/client.ts` and `src/provisioner/apply.ts`):
+
+| Operation | Endpoint |
+|-----------|----------|
+| Create a custom list | `POST /project-templates/{tid}/custom-lists` |
+| Read a list (returns the list object; values are in `Values`) | `GET /project-templates/{tid}/custom-lists/{listId}` |
+| Add list values | `POST /project-templates/{tid}/custom-lists/{listId}/values` |
+| Create a custom field | `POST /project-templates/{tid}/custom-properties` |
+| Delete a custom field (rollback) | `DELETE /project-templates/{tid}/custom-properties/{id}` |
+| Create a component | `POST /projects/{id}/components` |
+
+**Gotchas found against a live instance:**
+- **`PropertyNumber` must be sent.** Without it Spira stores the field in slot 0, which is invalid and stops Spira opening any test case in the product. The client picks the first free slot (1–30).
+- **Spira's reply can't be trusted.** The POST returns 200 with what looks like a correct field. The client re-reads the template and deletes the field if the stored record is wrong.
+- **List bindings can't be set through the API.** Creating a List/MultiList field with a `CustomList`, or PUTting the list onto it afterwards, returns 200 but the field is stored with no list. The PUT only updates name, deleted flag and options. So the client refuses to create types 6 and 7, and Apply asks an admin to create them in the UI with the list the tool created.
+- **Broken fields can be deleted** through the API, which is how a broken template is repaired.
+
 ## Test Set Endpoints (Zephyr import)
 
 When importing a Zephyr bundle that includes a test cycle, the tool also uses the Test Set endpoints to create a Spira Test Set and map its member test cases in order:
