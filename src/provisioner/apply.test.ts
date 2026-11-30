@@ -17,6 +17,8 @@ function mockClient(overrides?: Partial<SpiraApiClient>): SpiraApiClient {
     createCustomList: vi.fn().mockResolvedValue({ customListId: 999 }),
     createCustomProperty: vi.fn().mockResolvedValue({}),
     createComponent: vi.fn().mockResolvedValue({ componentId: 1, name: 'c', active: true }),
+    getCustomLists: vi.fn().mockResolvedValue([]),
+    getCustomListValues: vi.fn().mockResolvedValue([]),
     ...overrides,
   } as unknown as SpiraApiClient;
 }
@@ -89,12 +91,29 @@ describe('applyProvisioning', () => {
       multiSelect: ['Region'], // force multilist despite multiValued=false
     }, logger);
 
+    // The list is created; the list FIELD is a manual step (the API can't attach lists).
     expect(client.createCustomList).toHaveBeenCalledWith('Region', ['APAC', 'EMEA']);
-    // multilist == type 7, bound to the newly created list id.
-    expect(client.createCustomProperty).toHaveBeenCalledWith(
-      expect.objectContaining({ name: 'Region', customPropertyTypeId: 7, customListId: 999 }),
-    );
-    expect(res.propertiesCreated[0]).toMatchObject({ name: 'Region', type: 'multilist' });
+    expect(client.createCustomProperty).not.toHaveBeenCalled();
+    expect(res.propertiesCreated).toEqual([]);
+    expect(res.manualFields).toEqual([
+      { fieldName: 'Region', type: 'multilist', listName: 'Region', listId: 999, valueCount: 2, sourceName: 'Region', replaces: undefined },
+    ]);
+  });
+
+  it('reuses an existing list with the same name instead of creating a second one', async () => {
+    const client = mockClient({
+      getCustomLists: vi.fn().mockResolvedValue([{ customListId: 70, name: 'region' }]),
+      getCustomListValues: vi.fn().mockResolvedValue([{ customPropertyValueId: 1, name: 'EMEA', active: true }]),
+    });
+    const res = await applyProvisioning(client, {
+      metadata: metadata(),
+      gaps: gaps({ newProperties: [{ name: 'Region', uniqueValues: ['EMEA', 'APAC'], rowCount: 20, multiValued: false }] }),
+      fieldTypes: { Region: 'list' },
+    }, logger);
+
+    expect(client.createCustomList).not.toHaveBeenCalled();
+    expect(client.addCustomListValues).toHaveBeenCalledWith(70, ['APAC']);
+    expect(res.manualFields[0]).toMatchObject({ fieldName: 'Region', type: 'list', listId: 70 });
   });
 
   describe('per-field type switch (fieldTypes)', () => {
@@ -125,23 +144,21 @@ describe('applyProvisioning', () => {
       }, logger);
 
       expect(client.createCustomList).toHaveBeenCalledWith('Transaction Code', [...codes].sort());
-      expect(client.createCustomProperty).toHaveBeenCalledWith(
-        expect.objectContaining({ name: 'Transaction Code', customPropertyTypeId: 6, customListId: 999 }),
-      );
-      expect(res.propertiesCreated[0].type).toBe('list');
+      expect(client.createCustomProperty).not.toHaveBeenCalled();
+      expect(res.manualFields[0]).toMatchObject({ fieldName: 'Transaction Code', type: 'list', listId: 999, valueCount: 40 });
     });
 
-    it('Multi-select list: creates a multi-select (type 7) list', async () => {
+    it('Multi-select list: prepares the list and asks for a Multi-select field by hand', async () => {
       const client = mockClient();
-      await applyProvisioning(client, {
+      const res = await applyProvisioning(client, {
         metadata: metadata(),
         gaps: gaps({ newProperties: [txGap] }),
         fieldTypes: { 'Transaction Code': 'multilist' },
       }, logger);
 
-      expect(client.createCustomProperty).toHaveBeenCalledWith(
-        expect.objectContaining({ name: 'Transaction Code', customPropertyTypeId: 7, customListId: 999 }),
-      );
+      expect(client.createCustomProperty).not.toHaveBeenCalled();
+      expect(res.manualFields[0]).toMatchObject({ fieldName: 'Transaction Code', type: 'multilist' });
+      expect(res.totals.manualFields).toBe(1);
     });
 
     it('Auto (or no choice) keeps the inferred type — high-cardinality codes become text', async () => {
@@ -192,11 +209,14 @@ describe('applyProvisioning', () => {
       }, logger);
 
       expect(client.createCustomList).toHaveBeenCalledWith('Country (Multi-Select)', ['CH', 'DE', 'HU']);
-      expect(client.createCustomProperty).toHaveBeenCalledWith(
-        expect.objectContaining({ name: 'Country (Multi-Select)', customPropertyTypeId: 7, customListId: 999 }),
-      );
+      expect(client.createCustomProperty).not.toHaveBeenCalled();
+      expect(res.manualFields[0]).toMatchObject({
+        fieldName: 'Country (Multi-Select)', type: 'multilist', listId: 999, sourceName: 'Country Code', replaces: 'Country',
+      });
       expect(res.redirects).toEqual({ 'Country Code': 'Country (Multi-Select)' });
-      expect(res.replacementFields[0]).toMatchObject({ sourceName: 'Country Code', replaces: 'Country', type: 'multilist', reused: false });
+      expect(res.replacementFields[0]).toMatchObject({
+        sourceName: 'Country Code', replaces: 'Country', type: 'multilist', reused: false, pending: true,
+      });
       expect(res.totals.replacementFields).toBe(1);
       // The old field's list is NOT topped up any more: its values go to the new field.
       expect(client.addCustomListValues).not.toHaveBeenCalled();

@@ -489,7 +489,7 @@ export function createServer() {
       const warnings = resolveZephyrMetadata(bundle.testCases, metadata);
       for (const m of redirected.missing) {
         warnings.unshift(
-          `"${m.source}" was set to go to replacement field "${m.target}", which no longer exists — using normal matching instead.`,
+          `"${m.source}" was set to go to replacement field "${m.target}", which isn't in Spira yet (create it in Administration → Custom Properties) — using normal matching for now.`,
         );
       }
 
@@ -880,9 +880,11 @@ export function createServer() {
       return;
     }
     const gaps = session.zephyrGaps;
-    const { multiSelect, fieldTypes } = (req.body ?? {}) as {
+    const { multiSelect, fieldTypes, confirmShared } = (req.body ?? {}) as {
       multiSelect?: string[];
       fieldTypes?: Record<string, FieldMode>;
+      /** The user has confirmed changing a template other products also use. */
+      confirmShared?: boolean;
     };
     const typeOfId = (id: number) => (id === 1 ? 'text' : id === 6 ? 'list' : id === 7 ? 'multilist' : undefined);
     const typeChanges = gaps.sourceFields.filter(sf => {
@@ -907,6 +909,21 @@ export function createServer() {
         return;
       }
 
+      // Fields and lists belong to the TEMPLATE, not the product. If other
+      // products share it, every change lands on them too — ask first.
+      const others = (await client.getProductsUsingTemplate()).filter(p => p.productId !== s.spira.projectId);
+      if (others.length > 0 && !confirmShared) {
+        res.status(409).json({
+          ok: false,
+          needsSharedConfirm: true,
+          templateId: client.getTemplateId(),
+          products: others,
+          error: `This product's template (#${client.getTemplateId()}) is also used by ${others.length} other product(s). ` +
+            'Fields and lists created here will appear in all of them.',
+        });
+        return;
+      }
+
       const result = await applyProvisioning(client, { gaps, metadata: session.metadata, multiSelect, fieldTypes }, logger);
 
       // Remember which source fields now go to replacement fields.
@@ -921,7 +938,7 @@ export function createServer() {
 
       // When fields need a manual single→multi conversion, hand back a deep link
       // to the Spira template's Test Case custom-properties admin page.
-      const adminUrl = result.manualConversions.length || templateBroken
+      const adminUrl = result.manualConversions.length || result.manualFields.length || templateBroken
         ? customPropertyAdminUrl(s.spira.baseUrl, client.getTemplateId())
         : undefined;
       res.json({ ok: true, empty: false, result, adminUrl, templateBroken });

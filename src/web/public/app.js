@@ -390,9 +390,21 @@ $('zProvApply').addEventListener('click', async () => {
       '\n\nThe existing fields stay, so the product will have duplicate fields.';
   }
   if (!confirm(`${msg}\n\nContinue?`)) return;
+  const body = { fieldTypes: chosenFieldTypes() };
   const resultEl = $('zProvResult');
   resultEl.innerHTML = '<div class="status warn">Applying to Spira…</div>';
-  const r = await api.post('/api/zephyr/provision-apply', { fieldTypes: chosenFieldTypes() });
+  let r = await api.post('/api/zephyr/provision-apply', body);
+  // The template is shared with other products: everything created lands on them too.
+  if (!r.ok && r.needsSharedConfirm) {
+    const names = r.products.map((p) => `  • #${p.productId} ${p.name}`).join('\n');
+    const ok = confirm(
+      `Template #${r.templateId} is also used by ${r.products.length} other product(s):\n${names}\n\n` +
+      'Fields and lists created now will appear in ALL of them, and lists can only be removed by hand. ' +
+      'Usually you want a product with its own template instead.\n\nApply to the shared template anyway?',
+    );
+    if (!ok) { resultEl.innerHTML = '<div class="status warn">Not applied. Nothing was changed.</div>'; return; }
+    r = await api.post('/api/zephyr/provision-apply', { ...body, confirmShared: true });
+  }
   if (!r.ok) { resultEl.innerHTML = `<div class="status err">${escapeHtml(r.error || 'Failed.')}</div>`; return; }
   if (r.empty) { resultEl.innerHTML = `<div class="status ok">${escapeHtml(r.message)}</div>`; return; }
 
@@ -407,6 +419,24 @@ $('zProvApply').addEventListener('click', async () => {
     `created <strong>${res.totals.propertiesCreated}</strong> field(s)` +
     (res.totals.replacementFields ? `, <strong>${res.totals.replacementFields}</strong> replacement field(s)` : '') +
     ` and <strong>${res.totals.componentsCreated || 0}</strong> component(s). <strong>Parse again</strong> before importing.</div>`;
+  // Select / Multi-select fields: Spira's API can't attach a list to a field, so
+  // the lists are ready and an admin creates the fields. Shown first: the import
+  // can't use these fields until it's done.
+  if (res.manualFields && res.manualFields.length) {
+    const link = r.adminUrl
+      ? `<a href="${escapeAttr(r.adminUrl)}" target="_blank" rel="noopener">Open Custom Properties</a>`
+      : '<strong>Administration → Custom Properties</strong>';
+    html += '<div class="status warn" style="margin-top:10px;">' +
+      `<strong>Create ${res.manualFields.length} field(s) in Spira before importing.</strong> ` +
+      'Their lists, with all the values, are ready. Spira only lets you attach a list to a field in its admin screen. ' +
+      `${link}, then for each row click <em>Add</em>, enter the name, choose the type and pick the list. Then parse again.` +
+      '<table style="margin-top:8px;"><thead><tr><th>Field name</th><th>Type</th><th>Custom list to pick</th><th>Values</th></tr></thead><tbody>' +
+      res.manualFields.map((m) =>
+        `<tr><td><strong>${escapeHtml(m.fieldName)}</strong>${m.replaces ? ` <span class="muted">(next to "${escapeHtml(m.replaces)}")</span>` : ''}</td>` +
+        `<td>${escapeHtml(m.type === 'multilist' ? 'Multi-Select List' : 'List')}</td>` +
+        `<td>${escapeHtml(m.listName)}</td><td>${m.valueCount}</td></tr>`).join('') +
+      '</tbody></table></div>';
+  }
   if (res.replacementFields && res.replacementFields.length) {
     html += '<h3 style="font-size:14px;color:var(--teal);margin:12px 0 6px;">New fields next to existing ones</h3>' +
       '<table><thead><tr><th>Zephyr field</th><th>Values now go to</th><th>Existing field (kept)</th></tr></thead><tbody>' +

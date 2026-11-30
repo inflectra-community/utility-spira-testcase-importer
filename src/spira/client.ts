@@ -86,8 +86,16 @@ export interface SpiraApiClient {
   addCustomListValues(customListId: number, names: string[]): Promise<CustomListValue[]>;
   /** Creates a new custom list (optionally seeded with values) and returns its id. */
   createCustomList(name: string, values: string[]): Promise<{ customListId: number }>;
-  /** Creates a new custom property on an artifact type. Returns its property number. */
+  /**
+   * Creates a new NON-list custom property (text, integer, …). List fields can't
+   * be created through Spira's API; this throws for them. Verified by a fresh
+   * read and deleted again if Spira stored it wrong.
+   */
   createCustomProperty(input: CreateCustomPropertyInput): Promise<CustomPropertyDefinition>;
+  /** Custom lists in the template. */
+  getCustomLists(): Promise<Array<{ customListId: number; name: string }>>;
+  /** Products that use this product's template (including this one). */
+  getProductsUsingTemplate(): Promise<Array<{ productId: number; name: string }>>;
   getTestCasePriorities(): Promise<TestCasePriority[]>;
   getTestCaseStatuses(): Promise<TestCaseStatus[]>;
   getTestCaseTypes(): Promise<TestCaseType[]>;
@@ -383,27 +391,33 @@ export function createSpiraClient(config: SpiraConfig, logger: Logger): SpiraApi
   /**
    * Creates a new custom property on an artifact type (default: Test Case).
    * POST /project-templates/{tid}/custom-properties
+   *
+   * Only NON-list types. Spira's API accepts a list binding on create (and even
+   * echoes it back) but never stores it, and its update call documents that it
+   * can't change it either. A list field without its list makes EVERY test case
+   * in the template fail to open, so list fields must be created in Spira's
+   * admin UI. The importer creates the list; an admin creates the field.
+   *
+   * The result is verified with a fresh read, not Spira's reply. If the stored
+   * record is wrong, it is deleted straight away and an error is thrown.
    */
   async function createCustomProperty(input: CreateCustomPropertyInput): Promise<CustomPropertyDefinition> {
     const tid = getTemplateId();
     const artifactTypeName = input.artifactTypeName ?? 'TestCase';
-    const isList = input.customPropertyTypeId === 6 || input.customPropertyTypeId === 7;
-
-    // A list property must be bound to its list. Without one, Spira's test case
-    // page throws a NullReferenceException.
-    if (isList && input.customListId == null) {
-      throw new Error(`Refusing to create list property "${input.name}" without a custom list.`);
+    if (input.customPropertyTypeId === 6 || input.customPropertyTypeId === 7) {
+      throw new Error(
+        `Can't create list field "${input.name}" through the API (Spira doesn't store the list). ` +
+        'Create it in Administration → Custom Properties and pick its custom list.',
+      );
     }
 
+    const read = async () =>
+      (await request<any[]>('GET', `/project-templates/${tid}/custom-properties/${artifactTypeName}`)) ?? [];
+
     // Spira does NOT pick a slot when PropertyNumber is omitted: it stores 0
-    // ("Custom_00"), outside the valid 1–30 range, and the record is unusable —
-    // every test case in the product then fails to open. So choose the first
-    // free slot ourselves, from the template as it is right now.
-    const existing = await request<any[]>(
-      'GET',
-      `/project-templates/${tid}/custom-properties/${artifactTypeName}`,
-    );
-    const used = new Set((existing ?? []).map(p => p.PropertyNumber ?? p.propertyNumber));
+    // ("Custom_00"), outside the valid 1–30 range, and the record is unusable.
+    // So choose the first free slot ourselves, from the template as it is now.
+    const used = new Set((await read()).map(p => p.PropertyNumber ?? p.propertyNumber));
     let propertyNumber: number | undefined;
     for (let n = 1; n <= 30; n++) {
       if (!used.has(n)) { propertyNumber = n; break; }
@@ -412,47 +426,66 @@ export function createSpiraClient(config: SpiraConfig, logger: Logger): SpiraApi
       throw new Error(`No free custom property slot (1–30) left for ${artifactTypeName} in this template.`);
     }
 
-    const body: Record<string, unknown> = {
+    // POST takes no artifact-type path segment — ArtifactTypeId in the body selects it.
+    const raw = await request<any>('POST', `/project-templates/${tid}/custom-properties`, {
       ProjectTemplateId: tid,
       ArtifactTypeId: input.artifactTypeId ?? ARTIFACT_TYPE_TEST_CASE,
       Name: input.name,
       CustomPropertyTypeId: input.customPropertyTypeId,
       PropertyNumber: propertyNumber,
-    };
-    if (isList) {
-      body.CustomList = { CustomPropertyListId: input.customListId };
-    }
-    // POST takes no artifact-type path segment — ArtifactTypeId in the body selects it.
-    const raw = await request<any>(
-      'POST',
-      `/project-templates/${tid}/custom-properties`,
-      body,
-    );
+    });
+    const id: number | undefined = raw?.CustomPropertyId ?? raw?.customPropertyId;
 
-    const created: CustomPropertyDefinition = {
-      customPropertyId: raw?.CustomPropertyId ?? raw?.customPropertyId,
-      propertyNumber: raw?.PropertyNumber ?? raw?.propertyNumber,
-      name: raw?.Name ?? raw?.name ?? input.name,
-      artifactTypeName,
-      customPropertyTypeId: raw?.CustomPropertyTypeId ?? input.customPropertyTypeId,
-      customPropertyTypeName: raw?.CustomPropertyTypeName ?? '',
-      customListId: raw?.CustomList?.CustomPropertyListId,
-      isRequired: raw?.IsRequired ?? false,
-    };
-
-    // Don't trust the 200: check Spira stored what we asked for, so a bad record
-    // is reported straight away instead of breaking the test case page later.
-    const badSlot = !(created.propertyNumber >= 1 && created.propertyNumber <= 30);
-    const unbound = isList && created.customListId !== input.customListId;
-    if (badSlot || unbound) {
+    // Check what Spira actually stored.
+    const stored = (await read()).find(p => (p.CustomPropertyId ?? p.customPropertyId) === id);
+    const slot = stored?.PropertyNumber ?? stored?.propertyNumber;
+    const typeId = stored?.CustomPropertyTypeId ?? stored?.customPropertyTypeId;
+    if (!stored || !(slot >= 1 && slot <= 30) || typeId !== input.customPropertyTypeId) {
+      let rolledBack = false;
+      if (id !== undefined) {
+        try {
+          await request<unknown>('DELETE', `/project-templates/${tid}/custom-properties/${id}`);
+          rolledBack = true;
+        } catch { /* reported below */ }
+      }
       throw new Error(
-        `Spira created custom property "${input.name}" incorrectly ` +
-        `(slot ${created.propertyNumber}, list ${created.customListId ?? 'none'}; ` +
-        `expected slot ${propertyNumber}${isList ? `, list ${input.customListId}` : ''}). ` +
-        `Fix or delete it in Administration → Custom Properties before importing.`,
+        `Spira stored custom property "${input.name}" incorrectly ` +
+        `(slot ${slot ?? 'none'}, type ${typeId ?? 'none'}; expected slot ${propertyNumber}, type ${input.customPropertyTypeId}). ` +
+        (rolledBack
+          ? 'It has been deleted again.'
+          : `It could NOT be deleted — remove field ${id ?? '?'} in Administration → Custom Properties before importing.`),
       );
     }
-    return created;
+
+    return {
+      customPropertyId: id!,
+      propertyNumber: slot,
+      name: stored.Name ?? stored.name ?? input.name,
+      artifactTypeName,
+      customPropertyTypeId: typeId,
+      customPropertyTypeName: stored.CustomPropertyTypeName ?? stored.customPropertyTypeName ?? '',
+      customListId: undefined,
+      isRequired: stored.IsRequired ?? false,
+    };
+  }
+
+  /** Custom lists in the template (id + name). GET /project-templates/{tid}/custom-lists */
+  async function getCustomLists(): Promise<Array<{ customListId: number; name: string }>> {
+    const tid = getTemplateId();
+    const raw = await request<any[]>('GET', `/project-templates/${tid}/custom-lists`);
+    return (raw ?? []).map(l => ({
+      customListId: l.CustomPropertyListId ?? l.customPropertyListId,
+      name: l.Name ?? l.name ?? '',
+    }));
+  }
+
+  /** Products (id + name) that use this product's template. GET /projects */
+  async function getProductsUsingTemplate(): Promise<Array<{ productId: number; name: string }>> {
+    const tid = getTemplateId();
+    const raw = await request<any[]>('GET', '/projects');
+    return (raw ?? [])
+      .filter(p => (p.ProjectTemplateId ?? p.projectTemplateId) === tid)
+      .map(p => ({ productId: p.ProjectId ?? p.projectId, name: p.Name ?? p.name ?? '' }));
   }
 
   /**
@@ -717,6 +750,8 @@ export function createSpiraClient(config: SpiraConfig, logger: Logger): SpiraApi
     addCustomListValues,
     createCustomList,
     createCustomProperty,
+    getCustomLists,
+    getProductsUsingTemplate,
     getTestCasePriorities,
     getTestCaseStatuses,
     getTestCaseTypes,

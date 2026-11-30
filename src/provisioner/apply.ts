@@ -2,17 +2,23 @@
  * Provisioner — direct apply
  *
  * Applies template gaps straight to Spira via the REST API instead of exporting
- * a SpiraProvisioner structure file. This covers the case the external tool
- * can't: adding missing values to a custom list that already exists.
+ * a SpiraProvisioner structure file.
  *
- * Two kinds of gap are handled:
- *   - Missing list values on an existing custom property → POST new values to
- *     that property's backing custom list.
- *   - A brand-new custom property the data references but the template lacks →
- *     create a custom list (for list/multilist types) then the property.
+ * What it does:
+ *   - Missing list values on an existing list field → adds them to its list.
+ *   - A field the template lacks:
+ *       · free text (and other non-list types) → creates the field.
+ *       · Select / Multi-select → creates (or reuses) the custom LIST with all
+ *         the values, and reports a manual step: an admin creates the field in
+ *         Spira's UI and picks that list. Spira's API can't attach a list to a
+ *         field — it accepts the request but doesn't store the list, and a list
+ *         field without its list breaks every test case in the template.
+ *   - An existing field of the wrong type, when the user chose another type →
+ *     a REPLACEMENT field next to it (e.g. "Transaction Code (Text)"), created
+ *     the same way, and a redirect so the source field's values go there.
+ *   - Missing components → creates them (they belong to the product).
  *
- * Priority/status/component gaps are NOT handled here (components are a built-in
- * artifact field the admin manages; priority/status are workflow config).
+ * Priority/status gaps are not handled (workflow configuration).
  */
 
 import type { SpiraApiClient } from '../spira/client.js';
@@ -34,9 +40,9 @@ export interface ProvisionApplyInput {
   /**
    * Per-field type choice, keyed by the SOURCE field name.
    *  - Field not in Spira: absent/`auto` lets inference decide; otherwise the
-   *    field is created with that type.
+   *    field is set up with that type.
    *  - Field already in Spira: absent/`auto` keeps the existing field. A
-   *    different type creates a REPLACEMENT field (e.g. "Transaction Code (Text)")
+   *    different type sets up a REPLACEMENT field (e.g. "Transaction Code (Text)")
    *    and redirects the source field to it — Spira can't change a field's type.
    */
   fieldTypes?: Record<string, FieldMode>;
@@ -44,50 +50,74 @@ export interface ProvisionApplyInput {
   listValueThreshold?: number;
 }
 
+/** A Select / Multi-select field an admin must create in Spira's UI. */
+export interface ManualFieldStep {
+  /** Name to give the field. */
+  fieldName: string;
+  type: 'list' | 'multilist';
+  /** The custom list to pick for it (already created, with the values). */
+  listName: string;
+  listId: number;
+  valueCount: number;
+  /** The Zephyr field whose values go there. */
+  sourceName: string;
+  /** Set when this is a replacement for an existing field of another type. */
+  replaces?: string;
+}
+
 export interface ProvisionApplyResult {
-  /** Existing properties that had values added: name → values added. */
+  /** Existing lists that had values added: name → values added. */
   valuesAdded: Array<{ property: string; values: string[] }>;
-  /** New custom properties created: name → type. */
+  /** Fields created through the API (non-list types only). */
   propertiesCreated: Array<{ name: string; type: string; values?: string[] }>;
+  /** Select / Multi-select fields to create by hand; their lists are ready. */
+  manualFields: ManualFieldStep[];
   /** Components created in the project's Components field. */
   componentsCreated: string[];
   /**
-   * Existing single-select list fields the user wants as multi-select. Spira
-   * can't convert a field's type via the API (the type is fixed at creation),
-   * so these require a one-time manual toggle in the admin UI. Reported, not
-   * applied. Values are still added to the field regardless of its type.
+   * Existing single-select list fields the user wants as multi-select, without
+   * choosing a replacement field. Reported, not applied.
    */
   manualConversions: string[];
   /**
    * Replacement fields for existing fields of the wrong type. The original field
-   * stays in the template, so the product now has two fields of that name.
+   * stays in the template, so the product ends up with two fields of that name.
+   * For list types the field itself is a manual step (see manualFields).
    */
   replacementFields: Array<{
     sourceName: string;
-    /** The existing field being replaced. */
     replaces: string;
     replacesType: string;
-    /** The replacement field the values now go to. */
     name: string;
     type: string;
     /** True if a field with that name and type already existed and was reused. */
     reused: boolean;
+    /** True when the field still has to be created by hand. */
+    pending: boolean;
   }>;
   /** Source field → replacement field, for the caller to persist. */
   redirects: Record<string, string>;
   /** Non-fatal problems (e.g. a value Spira rejected). */
   warnings: string[];
   /** Totals for a quick summary. */
-  totals: { valuesAdded: number; propertiesCreated: number; componentsCreated: number; replacementFields: number };
+  totals: {
+    valuesAdded: number;
+    propertiesCreated: number;
+    componentsCreated: number;
+    replacementFields: number;
+    manualFields: number;
+  };
 }
 
 const PROP_TYPE = { text: 1, integer: 2, boolean: 4, date: 5, list: 6, multilist: 7 } as const;
+const TYPE_LIST = 6;
+
+const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 /**
  * Applies the gap analysis to the connected Spira product.
- * Idempotency: callers should re-fetch metadata and re-run gap analysis after
- * applying; re-adding an existing value may error, so such errors are captured
- * as warnings rather than failing the whole run.
+ * Callers should re-fetch metadata and re-run gap analysis afterwards. Errors
+ * are captured as warnings rather than failing the whole run.
  */
 export async function applyProvisioning(
   client: SpiraApiClient,
@@ -98,21 +128,59 @@ export async function applyProvisioning(
   const result: ProvisionApplyResult = {
     valuesAdded: [],
     propertiesCreated: [],
+    manualFields: [],
     componentsCreated: [],
     manualConversions: [],
     replacementFields: [],
     redirects: {},
     warnings: [],
-    totals: { valuesAdded: 0, propertiesCreated: 0, componentsCreated: 0, replacementFields: 0 },
+    totals: { valuesAdded: 0, propertiesCreated: 0, componentsCreated: 0, replacementFields: 0, manualFields: 0 },
   };
 
   const wantsMulti = (name: string, dataDefault: boolean) =>
     Array.isArray(multiSelect) ? multiSelect.includes(name) : dataDefault;
 
-  // Spira custom property type ids: 6 = single-select List, 7 = MultiList.
-  const TYPE_LIST = 6;
+  // The template's lists, fetched once. Lists can't be deleted through the API,
+  // so reuse one with the same name rather than creating a second.
+  let lists: Array<{ customListId: number; name: string }> | undefined;
+  const ensureList = async (name: string, values: string[]): Promise<number> => {
+    lists ??= await client.getCustomLists();
+    const existing = lists.find(l => sameName(l.name, name));
+    if (existing) {
+      const have = await client.getCustomListValues(existing.customListId);
+      const missing = values.filter(v => !matchListValue(v, have, x => x.name, x => x.active));
+      if (missing.length) {
+        await client.addCustomListValues(existing.customListId, missing);
+        result.valuesAdded.push({ property: existing.name, values: missing });
+        result.totals.valuesAdded += missing.length;
+      }
+      return existing.customListId;
+    }
+    const created = await client.createCustomList(name, values);
+    lists.push({ customListId: created.customListId, name });
+    logger.info(`Created custom list "${name}" with ${values.length} value(s).`);
+    return created.customListId;
+  };
 
-  // 0. Existing fields of the wrong type → create a replacement field of the
+  /** Sets up a field: creates non-list fields; for lists, prepares the list and records the manual step. */
+  const setUpField = async (
+    fieldName: string,
+    mode: 'text' | 'list' | 'multilist' | 'integer' | 'boolean' | 'date',
+    values: string[],
+    sourceName: string,
+    replaces?: string,
+  ): Promise<'created' | 'manual'> => {
+    if (mode === 'list' || mode === 'multilist') {
+      const listId = await ensureList(fieldName, values);
+      result.manualFields.push({ fieldName, type: mode, listName: fieldName, listId, valueCount: values.length, sourceName, replaces });
+      result.totals.manualFields += 1;
+      return 'manual';
+    }
+    await client.createCustomProperty({ name: fieldName, customPropertyTypeId: PROP_TYPE[mode] });
+    return 'created';
+  };
+
+  // 0. Existing fields of the wrong type → set up a replacement field of the
   //    chosen type and redirect the source field to it.
   const sourceFields = gaps.sourceFields ?? [];
   for (const sf of sourceFields) {
@@ -123,20 +191,16 @@ export async function applyProvisioning(
 
     const name = replacementFieldName(sf.spira.name, mode);
     const values = [...sf.uniqueValues].sort();
-    const record = (reused: boolean) => {
+    const record = (reused: boolean, pending: boolean) => {
       result.redirects[sf.sourceName] = name;
       result.replacementFields.push({
-        sourceName: sf.sourceName,
-        replaces: sf.spira!.name,
-        replacesType: sf.spira!.typeName,
-        name,
-        type: mode,
-        reused,
+        sourceName: sf.sourceName, replaces: sf.spira!.name, replacesType: sf.spira!.typeName,
+        name, type: mode, reused, pending,
       });
       if (!reused) result.totals.replacementFields += 1;
     };
 
-    const existing = metadata.customProperties.find(p => p.name.trim().toLowerCase() === name.toLowerCase());
+    const existing = metadata.customProperties.find(p => sameName(p.name, name));
     if (existing) {
       if (existing.customPropertyTypeId !== wantTypeId) {
         result.warnings.push(
@@ -158,28 +222,16 @@ export async function applyProvisioning(
           }
         }
       }
-      record(true);
+      record(true, false);
       continue;
     }
 
-    let listForWarning: number | undefined;
     try {
-      if (mode === 'text') {
-        await client.createCustomProperty({ name, customPropertyTypeId: wantTypeId });
-      } else {
-        const list = await client.createCustomList(name, values);
-        listForWarning = list.customListId;
-        await client.createCustomProperty({ name, customPropertyTypeId: wantTypeId, customListId: list.customListId });
-      }
-      record(false);
-      logger.info(`Created replacement field "${name}" for "${sf.spira.name}".`);
+      const outcome = await setUpField(name, mode, values, sf.sourceName, sf.spira.name);
+      record(false, outcome === 'manual');
+      logger.info(`Replacement field "${name}" for "${sf.spira.name}": ${outcome === 'manual' ? 'list ready, field to create by hand' : 'created'}.`);
     } catch (err) {
-      const leftover = listForWarning !== undefined
-        ? ` Its custom list (#${listForWarning}) was created but is not attached to any field — remove it in Administration → Custom Lists.`
-        : '';
-      result.warnings.push(
-        `Could not create replacement field "${name}": ${err instanceof Error ? err.message : String(err)}.${leftover}`,
-      );
+      result.warnings.push(`Could not set up replacement field "${name}": ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -197,10 +249,8 @@ export async function applyProvisioning(
     if (replaced.has(mv.propertyName)) continue;
     const def = metadata.customProperties.find(p => p.name === mv.propertyName);
 
-    // If the user wants this field multi-select but it already exists as a
-    // single-select list, flag it: Spira can't change a field's type via the
-    // API (fixed at creation). The admin must toggle it in the UI once. We
-    // still add the values below so the list is ready either way.
+    // Wants multi-select but the field is single-select, and no replacement was
+    // chosen: advise. Values are still added below so the list is ready.
     if (def && def.customPropertyTypeId === TYPE_LIST && wantsMulti(mv.propertyName, mv.multiValued)) {
       result.manualConversions.push(mv.propertyName);
     }
@@ -222,10 +272,8 @@ export async function applyProvisioning(
     }
   }
 
-  // 2. New properties the template lacks → create list (if needed) + property.
+  // 2. Fields the template lacks → set them up with the chosen (or inferred) type.
   for (const np of gaps.newProperties) {
-    // An explicit per-field choice wins; otherwise the legacy multiSelect list /
-    // data default decides list-vs-multilist for fields inferred to be lists.
     const mode: FieldMode = fieldTypes?.[np.name] ?? 'auto';
     const resolved = resolveNewFieldType(
       {
@@ -237,33 +285,19 @@ export async function applyProvisioning(
       },
       listValueThreshold,
     );
-    const typeName = resolved.type;
-    const typeId = PROP_TYPE[typeName as keyof typeof PROP_TYPE] ?? PROP_TYPE.text;
+    const typeName = resolved.type as 'text' | 'list' | 'multilist' | 'integer' | 'boolean' | 'date';
+    const values = resolved.values ?? [...np.uniqueValues].sort();
 
-    let customListIdForWarning: number | undefined;
     try {
-      let customListId: number | undefined;
-      if (typeName === 'list' || typeName === 'multilist') {
-        const values = resolved.values ?? np.uniqueValues;
-        const createdList = await client.createCustomList(np.name, values);
-        customListId = createdList.customListId;
-        customListIdForWarning = customListId;
-        await client.createCustomProperty({ name: np.name, customPropertyTypeId: typeId, customListId });
-        result.propertiesCreated.push({ name: np.name, type: typeName, values });
-      } else {
-        await client.createCustomProperty({ name: np.name, customPropertyTypeId: typeId });
+      const outcome = await setUpField(np.name, typeName in PROP_TYPE ? typeName : 'text', values, np.name);
+      if (outcome === 'created') {
         result.propertiesCreated.push({ name: np.name, type: typeName });
+        result.totals.propertiesCreated += 1;
+        logger.info(`Created custom property "${np.name}" (${typeName}).`);
       }
-      result.totals.propertiesCreated += 1;
-      logger.info(`Created custom property "${np.name}" (${typeName}).`);
     } catch (err) {
-      // The list (if any) is created before the property, so a failed property
-      // leaves that list behind unbound. Say so, with its id, so it can be removed.
-      const leftover = customListIdForWarning !== undefined
-        ? ` Its custom list (#${customListIdForWarning}) was created but is not attached to any field — remove it in Administration → Custom Lists.`
-        : '';
       result.warnings.push(
-        `Could not create property "${np.name}": ${err instanceof Error ? err.message : String(err)}.${leftover}`,
+        `Could not set up field "${np.name}": ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }

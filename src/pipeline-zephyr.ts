@@ -115,7 +115,7 @@ export async function runZephyrPipeline(
   // send their values to the replacement field.
   const redirected = applyFieldRedirects(bundleResult.testCases, loadFieldRedirects(config.spira.projectId), metadata);
   for (const m of redirected.missing) {
-    logger.warn(`"${m.source}" was set to go to replacement field "${m.target}", which no longer exists — using normal matching.`);
+    logger.warn(`"${m.source}" was set to go to replacement field "${m.target}", which isn't in Spira yet (create it in Administration → Custom Properties) — using normal matching for now.`);
   }
 
   // Phase 3: Resolve Zephyr names to Spira IDs
