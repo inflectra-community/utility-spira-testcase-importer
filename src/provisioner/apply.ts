@@ -20,6 +20,8 @@ import type { Logger } from '../logger/index.js';
 import type { TemplateMetadata } from '../types/spira.js';
 import type { ZephyrGapAnalysis } from '../pipeline-zephyr.js';
 import { resolveNewFieldType, type FieldMode } from './index.js';
+import { replacementFieldName } from '../importer/field-redirects.js';
+import { matchListValue } from '../pipeline-zephyr.js';
 
 export interface ProvisionApplyInput {
   gaps: ZephyrGapAnalysis;
@@ -30,9 +32,12 @@ export interface ProvisionApplyInput {
    */
   multiSelect?: string[];
   /**
-   * Per-field type choice for fields that will be CREATED (name → mode).
-   * Absent or `auto` lets inference decide. Has no effect on fields that
-   * already exist: their type is fixed at creation and always wins.
+   * Per-field type choice, keyed by the SOURCE field name.
+   *  - Field not in Spira: absent/`auto` lets inference decide; otherwise the
+   *    field is created with that type.
+   *  - Field already in Spira: absent/`auto` keeps the existing field. A
+   *    different type creates a REPLACEMENT field (e.g. "Transaction Code (Text)")
+   *    and redirects the source field to it — Spira can't change a field's type.
    */
   fieldTypes?: Record<string, FieldMode>;
   /** Max distinct values before a NEW field is treated as text rather than a list. */
@@ -53,10 +58,27 @@ export interface ProvisionApplyResult {
    * applied. Values are still added to the field regardless of its type.
    */
   manualConversions: string[];
+  /**
+   * Replacement fields for existing fields of the wrong type. The original field
+   * stays in the template, so the product now has two fields of that name.
+   */
+  replacementFields: Array<{
+    sourceName: string;
+    /** The existing field being replaced. */
+    replaces: string;
+    replacesType: string;
+    /** The replacement field the values now go to. */
+    name: string;
+    type: string;
+    /** True if a field with that name and type already existed and was reused. */
+    reused: boolean;
+  }>;
+  /** Source field → replacement field, for the caller to persist. */
+  redirects: Record<string, string>;
   /** Non-fatal problems (e.g. a value Spira rejected). */
   warnings: string[];
   /** Totals for a quick summary. */
-  totals: { valuesAdded: number; propertiesCreated: number; componentsCreated: number };
+  totals: { valuesAdded: number; propertiesCreated: number; componentsCreated: number; replacementFields: number };
 }
 
 const PROP_TYPE = { text: 1, integer: 2, boolean: 4, date: 5, list: 6, multilist: 7 } as const;
@@ -78,8 +100,10 @@ export async function applyProvisioning(
     propertiesCreated: [],
     componentsCreated: [],
     manualConversions: [],
+    replacementFields: [],
+    redirects: {},
     warnings: [],
-    totals: { valuesAdded: 0, propertiesCreated: 0, componentsCreated: 0 },
+    totals: { valuesAdded: 0, propertiesCreated: 0, componentsCreated: 0, replacementFields: 0 },
   };
 
   const wantsMulti = (name: string, dataDefault: boolean) =>
@@ -88,8 +112,89 @@ export async function applyProvisioning(
   // Spira custom property type ids: 6 = single-select List, 7 = MultiList.
   const TYPE_LIST = 6;
 
+  // 0. Existing fields of the wrong type → create a replacement field of the
+  //    chosen type and redirect the source field to it.
+  const sourceFields = gaps.sourceFields ?? [];
+  for (const sf of sourceFields) {
+    const mode = fieldTypes?.[sf.sourceName];
+    if (!sf.spira || sf.redirected || !mode || mode === 'auto') continue;
+    const wantTypeId = PROP_TYPE[mode];
+    if (wantTypeId === sf.spira.typeId) continue; // already the chosen type: keep it
+
+    const name = replacementFieldName(sf.spira.name, mode);
+    const values = [...sf.uniqueValues].sort();
+    const record = (reused: boolean) => {
+      result.redirects[sf.sourceName] = name;
+      result.replacementFields.push({
+        sourceName: sf.sourceName,
+        replaces: sf.spira!.name,
+        replacesType: sf.spira!.typeName,
+        name,
+        type: mode,
+        reused,
+      });
+      if (!reused) result.totals.replacementFields += 1;
+    };
+
+    const existing = metadata.customProperties.find(p => p.name.trim().toLowerCase() === name.toLowerCase());
+    if (existing) {
+      if (existing.customPropertyTypeId !== wantTypeId) {
+        result.warnings.push(
+          `Skipped "${sf.sourceName}": a field named "${name}" already exists with a different type (${existing.customPropertyTypeName}).`,
+        );
+        continue;
+      }
+      // Reuse it; top up its list with any values it lacks.
+      if (mode !== 'text' && existing.customListId) {
+        const listValues = metadata.customLists.get(existing.customListId) ?? [];
+        const missing = values.filter(v => !matchListValue(v, listValues, x => x.name, x => x.active));
+        if (missing.length) {
+          try {
+            await client.addCustomListValues(existing.customListId, missing);
+            result.valuesAdded.push({ property: name, values: missing });
+            result.totals.valuesAdded += missing.length;
+          } catch (err) {
+            result.warnings.push(`Could not add values to "${name}": ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
+      record(true);
+      continue;
+    }
+
+    let listForWarning: number | undefined;
+    try {
+      if (mode === 'text') {
+        await client.createCustomProperty({ name, customPropertyTypeId: wantTypeId });
+      } else {
+        const list = await client.createCustomList(name, values);
+        listForWarning = list.customListId;
+        await client.createCustomProperty({ name, customPropertyTypeId: wantTypeId, customListId: list.customListId });
+      }
+      record(false);
+      logger.info(`Created replacement field "${name}" for "${sf.spira.name}".`);
+    } catch (err) {
+      const leftover = listForWarning !== undefined
+        ? ` Its custom list (#${listForWarning}) was created but is not attached to any field — remove it in Administration → Custom Lists.`
+        : '';
+      result.warnings.push(
+        `Could not create replacement field "${name}": ${err instanceof Error ? err.message : String(err)}.${leftover}`,
+      );
+    }
+  }
+
+  // An existing field is "replaced" when every source field that used it was redirected.
+  // Its values now go to the replacement field, so don't keep topping up the old list.
+  const replaced = new Set<string>();
+  for (const sf of sourceFields) {
+    if (!sf.spira) continue;
+    const users = sourceFields.filter(o => o.spira?.name === sf.spira!.name);
+    if (users.every(o => result.redirects[o.sourceName] || o.redirected)) replaced.add(sf.spira.name);
+  }
+
   // 1. Existing list properties missing some values → add them to the backing list.
   for (const mv of gaps.missingListValues) {
+    if (replaced.has(mv.propertyName)) continue;
     const def = metadata.customProperties.find(p => p.name === mv.propertyName);
 
     // If the user wants this field multi-select but it already exists as a

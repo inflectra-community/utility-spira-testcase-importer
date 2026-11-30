@@ -158,3 +158,6 @@ data/settings.json
 
 # Test set link plans (local state: members waiting for their test case)
 data/link-plans/
+
+# Field redirects (local state: source field -> replacement field, per product)
+data/field-redirects/

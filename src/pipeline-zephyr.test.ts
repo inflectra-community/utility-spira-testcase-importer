@@ -330,6 +330,35 @@ describe('matchListValue', () => {
   });
 });
 
+describe('analyzeZephyrGaps — sourceFields', () => {
+  it('lists every source field with the Spira field it maps to (or none)', () => {
+    const tcs = [
+      zephyrTc('T1', [{ name: 'Transaction Code', value: 'VA01' }, { name: 'Module', value: 'SD' }]),
+      zephyrTc('T2', [{ name: 'Transaction Code', value: 'VA01, VL10B' }]),
+    ];
+    const g = analyzeZephyrGaps(tcs, metadata());
+    const tx = g.sourceFields.find(s => s.sourceName === 'Transaction Code')!;
+    const mod = g.sourceFields.find(s => s.sourceName === 'Module')!;
+
+    expect(tx.spira).toMatchObject({ name: 'Transaction Code', typeId: 6, customListId: 10 });
+    expect(tx.uniqueValues.sort()).toEqual(['VA01', 'VL10B']);
+    expect(tx.rowCount).toBe(3);
+    expect(tx.multiValuedInData).toBe(true);
+    expect(tx.redirected).toBe(false);
+
+    expect(mod.spira).toBeUndefined();
+    expect(mod.multiValuedInData).toBe(false);
+  });
+
+  it('keeps the Zephyr name for a redirected field and marks it', () => {
+    const tc = zephyrTc('T1', [{ name: 'Transaction Code', value: 'VA01' }]);
+    // As applyFieldRedirects leaves it:
+    (tc.customProperties[0] as any).sourceName = 'Transaction Code';
+    const g = analyzeZephyrGaps([tc], metadata());
+    expect(g.sourceFields[0]).toMatchObject({ sourceName: 'Transaction Code', redirected: true });
+  });
+});
+
 describe('analyzeZephyrGaps — duplicate detection', () => {
   it('flags a code the source spells two ways, and merges them into ONE missing value', () => {
     const tcs = [

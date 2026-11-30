@@ -49,6 +49,13 @@ import {
   type FieldMode,
 } from '../provisioner/index.js';
 import { applyProvisioning } from '../provisioner/apply.js';
+import { checkTemplateHealth, describeTemplateProblems } from '../spira/template-health.js';
+import {
+  applyFieldRedirects,
+  loadFieldRedirects,
+  saveFieldRedirects,
+  replacementFieldName,
+} from '../importer/field-redirects.js';
 import {
   loadLinkPlan,
   saveLinkPlan,
@@ -77,6 +84,8 @@ interface ParsedSession {
   bundle?: ZephyrBundleResult;
   keyToRowIndex?: Map<string, number>;
   zephyrGaps?: ZephyrGapAnalysis;
+  /** Field redirects in force when this was parsed (JSON), to detect a stale parse. */
+  redirectSnapshot?: string;
   warnings: string[];
 }
 let currentSession: ParsedSession | null = null;
@@ -138,21 +147,22 @@ function buildSourceMapping(
   // resolve each to a Spira custom property by fuzzy name.
   const seen = new Set<string>();
   for (const tc of bundle.testCases) {
-    for (const cp of tc.customProperties as Array<{ name?: string }>) {
+    for (const cp of tc.customProperties as Array<{ name?: string; sourceName?: string }>) {
       const name = cp.name;
-      if (!name || seen.has(name)) continue;
-      seen.add(name);
+      const shown = cp.sourceName ?? name;
+      if (!name || !shown || seen.has(shown)) continue;
+      seen.add(shown);
       const def = fuzzyMatchName(name, metadata.customProperties, d => d.name);
       if (def) {
         rows.push({
-          source: `customFields → ${name}`,
+          source: `customFields → ${shown}`,
           target: `Custom Property → ${def.name}`,
           resolved: true,
-          note: `${def.customPropertyTypeName}${def.name !== name ? ' (matched by name)' : ''}`,
+          note: `${def.customPropertyTypeName}${cp.sourceName ? ' (replacement field)' : def.name !== name ? ' (matched by name)' : ''}`,
         });
       } else {
         rows.push({
-          source: `customFields → ${name}`,
+          source: `customFields → ${shown}`,
           target: '(no matching custom property)',
           resolved: false,
           note: 'not in the template — would be created if provisioned',
@@ -467,12 +477,21 @@ export function createServer() {
         if (key) keyToRowIndex.set(key, tc.sourceRowIndex);
       }
 
+      // Send source fields the user chose to replace to their replacement fields.
+      const redirects = loadFieldRedirects(s.spira.projectId);
+      const redirected = applyFieldRedirects(bundle.testCases, redirects, metadata);
+
       // Collect template gaps + the source→Spira field map BEFORE resolution
       // strips _zephyrMeta / named custom properties.
       const gaps = analyzeZephyrGaps(bundle.testCases, metadata);
       const sourceMapping = buildSourceMapping(bundle, metadata);
 
       const warnings = resolveZephyrMetadata(bundle.testCases, metadata);
+      for (const m of redirected.missing) {
+        warnings.unshift(
+          `"${m.source}" was set to go to replacement field "${m.target}", which no longer exists — using normal matching instead.`,
+        );
+      }
 
       if (s.import.rootFolder) {
         for (const tc of bundle.testCases) {
@@ -493,9 +512,40 @@ export function createServer() {
         keyToRowIndex,
         warnings,
         zephyrGaps: gaps,
+        redirectSnapshot: JSON.stringify(redirects),
       };
 
       const hasGaps = gaps.newProperties.length > 0 || gaps.missingListValues.length > 0;
+
+      // Per-field type choice: every source custom field, where it lands now, and
+      // what each choice would do. Replacement names come from here so the UI
+      // can't drift from what Apply creates.
+      const typeOfId = (id?: number) =>
+        id === 1 ? 'text' : id === 6 ? 'list' : id === 7 ? 'multilist' : undefined;
+      const fieldChoices = gaps.sourceFields.map(sf => ({
+        sourceName: sf.sourceName,
+        spiraName: sf.spira?.name,
+        spiraTypeName: sf.spira?.typeName,
+        spiraType: typeOfId(sf.spira?.typeId),
+        redirected: sf.redirected,
+        valueCount: sf.uniqueValues.length,
+        multiValuedInData: sf.multiValuedInData,
+        // For fields Spira doesn't have yet: what "Auto" would create.
+        suggestedType: sf.spira
+          ? undefined
+          : resolveNewFieldType(
+              { columnName: sf.sourceName, uniqueValues: sf.uniqueValues, rowCount: sf.rowCount, multiValued: sf.multiValuedInData },
+              20,
+            ).type,
+        // For existing fields: the field each other type would create.
+        replacementNames: sf.spira && !sf.redirected
+          ? {
+              text: replacementFieldName(sf.spira.name, 'text'),
+              list: replacementFieldName(sf.spira.name, 'list'),
+              multilist: replacementFieldName(sf.spira.name, 'multilist'),
+            }
+          : undefined,
+      }));
 
       // Only count members this bundle can actually resolve (cycles in a
       // multi-project export may reference test cases from sibling projects).
@@ -507,6 +557,7 @@ export function createServer() {
         format: 'zephyr',
         hasGaps,
         plan: {
+          fieldChoices,
           // Fields the export would provision, with the data-driven multi-select default,
           // so the UI can offer a per-field "Multi-select" choice before generating.
           provisionerFields: [
@@ -829,26 +880,51 @@ export function createServer() {
       return;
     }
     const gaps = session.zephyrGaps;
-    if (gaps.newProperties.length === 0 && gaps.missingListValues.length === 0) {
-      res.json({ ok: true, empty: true, message: 'Nothing to apply — every field and value is already in the template.' });
-      return;
-    }
     const { multiSelect, fieldTypes } = (req.body ?? {}) as {
       multiSelect?: string[];
       fieldTypes?: Record<string, FieldMode>;
     };
+    const typeOfId = (id: number) => (id === 1 ? 'text' : id === 6 ? 'list' : id === 7 ? 'multilist' : undefined);
+    const typeChanges = gaps.sourceFields.filter(sf => {
+      const mode = fieldTypes?.[sf.sourceName];
+      return sf.spira && !sf.redirected && mode && mode !== 'auto' && mode !== typeOfId(sf.spira.typeId);
+    });
+    if (gaps.newProperties.length === 0 && gaps.missingListValues.length === 0 &&
+        gaps.missingComponents.length === 0 && typeChanges.length === 0) {
+      res.json({ ok: true, empty: true, message: 'Nothing to apply — every field and value is already in the template.' });
+      return;
+    }
     const logger = createLogger();
     try {
       const s = loadSettings();
       const client = createSpiraClient(spiraConfigFromSettings(s), logger);
       await client.authenticate();
+
+      // Don't build on a template that's already broken.
+      const before = await checkTemplateHealth(client);
+      if (before.length > 0) {
+        res.status(409).json({ ok: false, error: describeTemplateProblems(before, client.getTemplateId()) });
+        return;
+      }
+
       const result = await applyProvisioning(client, { gaps, metadata: session.metadata, multiSelect, fieldTypes }, logger);
+
+      // Remember which source fields now go to replacement fields.
+      if (Object.keys(result.redirects).length > 0) {
+        saveFieldRedirects(s.spira.projectId, { ...loadFieldRedirects(s.spira.projectId), ...result.redirects });
+      }
+
+      // Re-check: if Spira stored a field we just created incorrectly, say so now,
+      // before anyone imports into it.
+      const after = await checkTemplateHealth(client);
+      const templateBroken = after.length > 0 ? describeTemplateProblems(after, client.getTemplateId()) : undefined;
+
       // When fields need a manual single→multi conversion, hand back a deep link
       // to the Spira template's Test Case custom-properties admin page.
-      const adminUrl = result.manualConversions.length
-        ? customPropertyAdminUrl(s.spira.baseUrl, session.metadata.templateId)
+      const adminUrl = result.manualConversions.length || templateBroken
+        ? customPropertyAdminUrl(s.spira.baseUrl, client.getTemplateId())
         : undefined;
-      res.json({ ok: true, empty: false, result, adminUrl });
+      res.json({ ok: true, empty: false, result, adminUrl, templateBroken });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -877,6 +953,23 @@ export function createServer() {
     try {
       const client = createSpiraClient(spiraConfigFromSettings(s), logger);
       await client.authenticate();
+
+      // A field redirect created since this parse means the parsed test cases
+      // still point at the OLD field. Importing now would put values there.
+      if (session.format === 'zephyr' &&
+          session.redirectSnapshot !== JSON.stringify(loadFieldRedirects(s.spira.projectId))) {
+        send('error', { message: 'Field types changed since this bundle was parsed. Parse it again, then import.' });
+        return;
+      }
+
+      // Never import into a template with a broken custom field: Spira can't
+      // open any test case in it. Checked fresh here (not from the parse), so it
+      // also catches a field created by "Apply to Spira now" after the parse.
+      const templateProblems = await checkTemplateHealth(client);
+      if (templateProblems.length > 0) {
+        send('error', { message: describeTemplateProblems(templateProblems, client.getTemplateId()) });
+        return;
+      }
 
       send('phase', { message: dryRun ? 'Dry-run: validating only' : 'Importing test cases' });
 

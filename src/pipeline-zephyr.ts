@@ -30,6 +30,8 @@ import { uploadAttachments, type PendingAttachment } from './importer/attachment
 import { importTestSet, type TestSetImportResult } from './importer/test-set-importer.js';
 import { createTestSetFolderResolver } from './importer/test-set-folder-resolver.js';
 import { syncLinkPlan, type CreatedTestSetLinks } from './importer/link-plan.js';
+import { applyFieldRedirects, loadFieldRedirects } from './importer/field-redirects.js';
+import { checkTemplateHealth, describeTemplateProblems } from './spira/template-health.js';
 
 /**
  * Runs the Zephyr bundle import pipeline.
@@ -67,13 +69,24 @@ export async function runZephyrPipeline(
 
   // Phase 1b: Retrieve Template Metadata
   logger.info('Phase 1b: Retrieving template metadata...');
-  const metadataResult = await fetchAllMetadata(spiraClient, config.spira, 0, logger);
+  const metadataResult = await fetchAllMetadata(spiraClient, config.spira, spiraClient.getTemplateId(), logger);
   const metadata: TemplateMetadata = metadataResult.metadata;
   if (metadataResult.failures.length > 0) {
     logger.warn(`Some metadata could not be retrieved: ${metadataResult.failures.map(f => f.field).join(', ')}`);
   }
   logger.info(`Retrieved metadata: ${metadata.customProperties.length} custom properties, ` +
     `${metadata.priorities.length} priorities, ${metadata.statuses.length} statuses`);
+
+  // A broken custom field makes every test case in the product unopenable, so
+  // importing would only add more of them. Stop here.
+  const templateProblems = await checkTemplateHealth(spiraClient);
+  if (templateProblems.length > 0) {
+    const message = describeTemplateProblems(templateProblems, spiraClient.getTemplateId());
+    logger.error(message);
+    process.stderr.write(`\n❌ ${message}\n`);
+    await logger.persist(config.logFile);
+    return;
+  }
 
   // Phase 2: Parse Zephyr Bundle
   logger.info('Phase 2: Parsing Zephyr Scale bundle...');
@@ -96,6 +109,13 @@ export async function runZephyrPipeline(
   for (const tc of bundleResult.testCases) {
     const key = (tc as any)._zephyrMeta?.key as string | undefined;
     if (key) keyToRowIndex.set(key, tc.sourceRowIndex);
+  }
+
+  // Source fields replaced by a field of a different type (set up in the web UI)
+  // send their values to the replacement field.
+  const redirected = applyFieldRedirects(bundleResult.testCases, loadFieldRedirects(config.spira.projectId), metadata);
+  for (const m of redirected.missing) {
+    logger.warn(`"${m.source}" was set to go to replacement field "${m.target}", which no longer exists — using normal matching.`);
   }
 
   // Phase 3: Resolve Zephyr names to Spira IDs
@@ -699,7 +719,34 @@ export interface ZephyrDuplicateGroup {
   values: string[];
 }
 
+/**
+ * Every custom field the source uses, and the Spira field its values go to.
+ * Drives the per-field type choice in the UI.
+ */
+export interface ZephyrSourceField {
+  /** Field name as it appears in the Zephyr data. */
+  sourceName: string;
+  /** The existing Spira field the values go to, if there is one. */
+  spira?: {
+    id: number;
+    name: string;
+    typeId: number;
+    typeName: string;
+    customListId?: number;
+  };
+  /** True when the values go to a replacement field the importer created. */
+  redirected: boolean;
+  /** Distinct values (comma-split, case/space-normalised; first spelling wins). */
+  uniqueValues: string[];
+  /** Values observed, with repeats. */
+  rowCount: number;
+  /** True if any row held more than one comma-separated value. */
+  multiValuedInData: boolean;
+}
+
 export interface ZephyrGapAnalysis {
+  /** Every source custom field and where it lands in Spira. */
+  sourceFields: ZephyrSourceField[];
   /** Near-duplicate values found in the source data and in existing Spira lists. */
   duplicates: ZephyrDuplicateGroup[];
   newProperties: ZephyrNewProperty[];
@@ -753,6 +800,14 @@ export function analyzeZephyrGaps(
   const missingByProp = new Map<string, { def: typeof metadata.customProperties[number]; missing: Map<string, string> }>();
   const missingComponents = new Set<string>();
   const unprovisionable = new Set<string>();
+  // Per source field (keyed by its Zephyr name): where it lands and its values.
+  const sources = new Map<string, {
+    def?: typeof metadata.customProperties[number];
+    redirected: boolean;
+    values: Map<string, string>;
+    occurrences: number;
+    multi: boolean;
+  }>();
 
   for (const tc of testCases) {
     const meta = (tc as any)._zephyrMeta as { priority?: string; status?: string; component?: string } | undefined;
@@ -777,6 +832,25 @@ export function analyzeZephyrGaps(
       const values = splitMultiValue(cp.value);
 
       const cpDef = fuzzyMatchName(cpName, metadata.customProperties, d => d.name);
+
+      // Record the source field (by its original Zephyr name, even if redirected).
+      const sourceName: string = (cp as any).sourceName ?? cpName;
+      if (!sources.has(sourceName)) {
+        sources.set(sourceName, {
+          def: cpDef,
+          redirected: (cp as any).sourceName !== undefined,
+          values: new Map(),
+          occurrences: 0,
+          multi: false,
+        });
+      }
+      const src = sources.get(sourceName)!;
+      for (const v of values) {
+        const k = listValueKey(v);
+        if (!src.values.has(k)) src.values.set(k, v);
+      }
+      src.occurrences += values.length;
+      if (values.length > 1) src.multi = true;
 
       // Key by the matched Spira field name (e.g. source "Country Code" → Spira
       // "Country") so the flag lines up with how gaps are reported below.
@@ -857,7 +931,25 @@ export function analyzeZephyrGaps(
     }
   }
 
+  const sourceFields: ZephyrSourceField[] = [...sources.entries()].map(([sourceName, s]) => ({
+    sourceName,
+    spira: s.def
+      ? {
+          id: s.def.customPropertyId,
+          name: s.def.name,
+          typeId: s.def.customPropertyTypeId,
+          typeName: s.def.customPropertyTypeName,
+          customListId: s.def.customListId,
+        }
+      : undefined,
+    redirected: s.redirected,
+    uniqueValues: [...s.values.values()],
+    rowCount: s.occurrences,
+    multiValuedInData: s.multi,
+  }));
+
   return {
+    sourceFields,
     duplicates,
     newProperties,
     missingListValues,

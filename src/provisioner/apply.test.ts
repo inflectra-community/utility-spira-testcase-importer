@@ -44,6 +44,7 @@ function metadata(): TemplateMetadata {
 
 function gaps(partial: Partial<ZephyrGapAnalysis>): ZephyrGapAnalysis {
   return {
+    sourceFields: [],
     duplicates: [],
     newProperties: [],
     missingListValues: [],
@@ -165,6 +166,119 @@ describe('applyProvisioning', () => {
       expect(client.createCustomProperty).not.toHaveBeenCalled();
       expect(client.addCustomListValues).toHaveBeenCalledWith(44, ['HU']);
       expect(res.propertiesCreated).toEqual([]);
+    });
+  });
+
+  describe('replacement fields (existing field, different type chosen)', () => {
+    // "Country" exists as a single-select list (type 6, list 44) in metadata().
+    const countrySource = {
+      sourceName: 'Country Code',
+      spira: { id: 1, name: 'Country', typeId: 6, typeName: 'List', customListId: 44 },
+      redirected: false,
+      uniqueValues: ['DE', 'HU', 'CH'],
+      rowCount: 6,
+      multiValuedInData: true,
+    };
+
+    it('creates "<field> (Multi-Select)" seeded with the source values, and redirects to it', async () => {
+      const client = mockClient();
+      const res = await applyProvisioning(client, {
+        metadata: metadata(),
+        gaps: gaps({
+          sourceFields: [countrySource],
+          missingListValues: [{ propertyName: 'Country', existingValues: ['DE'], missingValues: ['HU', 'CH'], multiValued: true }],
+        }),
+        fieldTypes: { 'Country Code': 'multilist' },
+      }, logger);
+
+      expect(client.createCustomList).toHaveBeenCalledWith('Country (Multi-Select)', ['CH', 'DE', 'HU']);
+      expect(client.createCustomProperty).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'Country (Multi-Select)', customPropertyTypeId: 7, customListId: 999 }),
+      );
+      expect(res.redirects).toEqual({ 'Country Code': 'Country (Multi-Select)' });
+      expect(res.replacementFields[0]).toMatchObject({ sourceName: 'Country Code', replaces: 'Country', type: 'multilist', reused: false });
+      expect(res.totals.replacementFields).toBe(1);
+      // The old field's list is NOT topped up any more: its values go to the new field.
+      expect(client.addCustomListValues).not.toHaveBeenCalled();
+      // And no "convert manually" advice for a field we've replaced.
+      expect(res.manualConversions).toEqual([]);
+    });
+
+    it('creates a plain text replacement with no list', async () => {
+      const client = mockClient();
+      const res = await applyProvisioning(client, {
+        metadata: metadata(),
+        gaps: gaps({ sourceFields: [countrySource] }),
+        fieldTypes: { 'Country Code': 'text' },
+      }, logger);
+
+      expect(client.createCustomList).not.toHaveBeenCalled();
+      expect(client.createCustomProperty).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'Country (Text)', customPropertyTypeId: 1 }),
+      );
+      expect(res.redirects).toEqual({ 'Country Code': 'Country (Text)' });
+    });
+
+    it('keeps the existing field when the choice is Keep, or the same type', async () => {
+      for (const choice of [undefined, 'auto', 'list'] as const) {
+        const client = mockClient();
+        const res = await applyProvisioning(client, {
+          metadata: metadata(),
+          gaps: gaps({ sourceFields: [countrySource] }),
+          fieldTypes: choice ? { 'Country Code': choice } : undefined,
+        }, logger);
+        expect(client.createCustomProperty).not.toHaveBeenCalled();
+        expect(res.redirects).toEqual({});
+      }
+    });
+
+    it('reuses an existing replacement field of the right type and tops up its list', async () => {
+      const md = metadata();
+      md.customProperties.push({
+        customPropertyId: 2, propertyNumber: 2, name: 'Country (Multi-Select)', artifactTypeName: 'TestCase',
+        customPropertyTypeId: 7, customPropertyTypeName: 'MultiList', customListId: 55, isRequired: false,
+      });
+      md.customLists.set(55, [{ customPropertyValueId: 1, name: 'DE', active: true }]);
+      const client = mockClient();
+      const res = await applyProvisioning(client, {
+        metadata: md,
+        gaps: gaps({ sourceFields: [countrySource] }),
+        fieldTypes: { 'Country Code': 'multilist' },
+      }, logger);
+
+      expect(client.createCustomProperty).not.toHaveBeenCalled();
+      expect(client.addCustomListValues).toHaveBeenCalledWith(55, ['CH', 'HU']);
+      expect(res.replacementFields[0].reused).toBe(true);
+      expect(res.redirects).toEqual({ 'Country Code': 'Country (Multi-Select)' });
+    });
+
+    it('refuses when a field with the replacement name exists with a different type', async () => {
+      const md = metadata();
+      md.customProperties.push({
+        customPropertyId: 2, propertyNumber: 2, name: 'Country (Text)', artifactTypeName: 'TestCase',
+        customPropertyTypeId: 2, customPropertyTypeName: 'Integer', isRequired: false,
+      });
+      const client = mockClient();
+      const res = await applyProvisioning(client, {
+        metadata: md,
+        gaps: gaps({ sourceFields: [countrySource] }),
+        fieldTypes: { 'Country Code': 'text' },
+      }, logger);
+
+      expect(client.createCustomProperty).not.toHaveBeenCalled();
+      expect(res.redirects).toEqual({});
+      expect(res.warnings[0]).toMatch(/already exists with a different type/);
+    });
+
+    it('does nothing for a field that is already redirected', async () => {
+      const client = mockClient();
+      const res = await applyProvisioning(client, {
+        metadata: metadata(),
+        gaps: gaps({ sourceFields: [{ ...countrySource, redirected: true }] }),
+        fieldTypes: { 'Country Code': 'text' },
+      }, logger);
+      expect(client.createCustomProperty).not.toHaveBeenCalled();
+      expect(res.redirects).toEqual({});
     });
   });
 

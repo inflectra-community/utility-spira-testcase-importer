@@ -381,7 +381,15 @@ $('zProvGenerate').addEventListener('click', () =>
   generateProvisioner('/api/zephyr/provisioner', 'zProvResult', { fieldTypes: chosenFieldTypes() }));
 
 $('zProvApply').addEventListener('click', async () => {
-  if (!confirm('This will add the listed values and fields directly to this Spira product\'s template. Continue?')) return;
+  const dups = [...document.querySelectorAll('.zType[data-existing]')]
+    .filter((s) => s.value !== 'auto')
+    .map((s) => `  • "${s.selectedOptions[0].dataset.newname}" (next to "${s.dataset.base}")`);
+  let msg = 'This will add the listed values and fields directly to this Spira product\'s template.';
+  if (dups.length) {
+    msg += `\n\nIt will also create ${dups.length} new field(s) alongside existing ones:\n${dups.join('\n')}` +
+      '\n\nThe existing fields stay, so the product will have duplicate fields.';
+  }
+  if (!confirm(`${msg}\n\nContinue?`)) return;
   const resultEl = $('zProvResult');
   resultEl.innerHTML = '<div class="status warn">Applying to Spira…</div>';
   const r = await api.post('/api/zephyr/provision-apply', { fieldTypes: chosenFieldTypes() });
@@ -389,9 +397,25 @@ $('zProvApply').addEventListener('click', async () => {
   if (r.empty) { resultEl.innerHTML = `<div class="status ok">${escapeHtml(r.message)}</div>`; return; }
 
   const res = r.result;
-  let html = `<div class="status ok">Applied to Spira: added <strong>${res.totals.valuesAdded}</strong> list value(s), ` +
-    `created <strong>${res.totals.propertiesCreated}</strong> field(s) ` +
-    `and <strong>${res.totals.componentsCreated || 0}</strong> component(s). Re-parse to pick up the changes.</div>`;
+  let html = '';
+  // The template got a broken field (Spira stored something we didn't ask for).
+  if (r.templateBroken) {
+    const link = r.adminUrl ? ` <a href="${escapeAttr(r.adminUrl)}" target="_blank" rel="noopener">Open Custom Properties</a>` : '';
+    html += `<div class="status err"><strong>Do not import.</strong> ${escapeHtml(r.templateBroken)}${link}</div>`;
+  }
+  html += `<div class="status ok">Applied to Spira: added <strong>${res.totals.valuesAdded}</strong> list value(s), ` +
+    `created <strong>${res.totals.propertiesCreated}</strong> field(s)` +
+    (res.totals.replacementFields ? `, <strong>${res.totals.replacementFields}</strong> replacement field(s)` : '') +
+    ` and <strong>${res.totals.componentsCreated || 0}</strong> component(s). <strong>Parse again</strong> before importing.</div>`;
+  if (res.replacementFields && res.replacementFields.length) {
+    html += '<h3 style="font-size:14px;color:var(--teal);margin:12px 0 6px;">New fields next to existing ones</h3>' +
+      '<table><thead><tr><th>Zephyr field</th><th>Values now go to</th><th>Existing field (kept)</th></tr></thead><tbody>' +
+      res.replacementFields.map((f) =>
+        `<tr><td>${escapeHtml(f.sourceName)}</td><td>${escapeHtml(f.name)} <span class="muted">(${escapeHtml(TYPE_LABEL[f.type] || f.type)}` +
+        `${f.reused ? ', already existed' : ''})</span></td><td>${escapeHtml(f.replaces)} <span class="muted">(${escapeHtml(f.replacesType)})</span></td></tr>`).join('') +
+      '</tbody></table>' +
+      '<p class="muted">The product now has duplicate fields. Hide or retire the old ones in Administration → Custom Properties once you\'re happy.</p>';
+  }
   if (res.valuesAdded.length) {
     html += '<h3 style="font-size:14px;color:var(--teal);margin:12px 0 6px;">Values added</h3>' +
       '<table><thead><tr><th>Property</th><th>Values</th></tr></thead><tbody>' +
@@ -417,7 +441,8 @@ $('zProvApply').addEventListener('click', async () => {
     html += '<div class="status warn" style="margin-top:10px;">' +
       `<strong>One manual step needed:</strong> ${res.manualConversions.map(escapeHtml).join(', ')} ` +
       `must be switched to <em>Multi-Select List</em> in Spira. The API can't change an existing ` +
-      `field's type, so open the ${link}, edit each field, set its type to Multi-Select List, then re-parse. ` +
+      `field's type, so either open the ${link}, edit each field, set its type to Multi-Select List and re-parse, ` +
+      `or pick <em>Multi-select (new field)</em> above to import into a new field instead. ` +
       `(The values have already been added.)<br>` +
       `<span class="muted">Note: switching to Multi-Select is effectively one-way — reverting to ` +
       `single-select later can lose multi-value data, so only convert if you're sure.</span></div>`;
@@ -456,6 +481,74 @@ function renderSourceMapping(rows) {
     `<summary>Source fields → Spira properties` +
     `<span class="sum-meta">${rows.length} field(s)${unresolved ? ` · ${unresolved} unmapped` : ''}</span></summary>` +
     `<div class="boxout-body">${body}</div></details>`;
+}
+
+// ── Per-field type choice ───────────────────────────────────────────────────
+// One row per Zephyr custom field. For a field Spira doesn't have, the user
+// picks the type it's created with. For an existing field, they can keep it or
+// pick another type — which creates a NEW field, because Spira can't change a
+// field's type. The choices are sent with Apply / Download as `fieldTypes`.
+const TYPE_LABEL = { text: 'Free text', list: 'Select', multilist: 'Multi-select' };
+
+function renderFieldChoices(choices) {
+  if (!choices.length) return '';
+  const rows = choices.map((c) => {
+    const f = escapeAttr(c.sourceName);
+    const typeName = escapeHtml(c.spiraTypeName || '');
+    let inSpira;
+    let control;
+    let note = '';
+    if (c.redirected) {
+      inSpira = `${escapeHtml(c.spiraName)} <span class="muted">(${typeName}, replacement field)</span>`;
+      control = `<span class="muted">${escapeHtml(TYPE_LABEL[c.spiraType] || c.spiraTypeName || '')}</span>`;
+    } else if (c.spiraName) {
+      inSpira = `${escapeHtml(c.spiraName)} <span class="muted">(${typeName})</span>`;
+      const keep = TYPE_LABEL[c.spiraType] || c.spiraTypeName || 'existing type';
+      control =
+        `<select class="zType" data-field="${f}" data-existing="${escapeAttr(c.spiraType || '')}" ` +
+        `data-base="${escapeAttr(c.spiraName)}" aria-label="Import ${f} as">` +
+        `<option value="auto" selected>Keep: ${escapeHtml(keep)}</option>` +
+        ['text', 'list', 'multilist']
+          .filter((t) => t !== c.spiraType)
+          .map((t) => `<option value="${t}" data-newname="${escapeAttr(c.replacementNames[t])}">${TYPE_LABEL[t]} (new field)</option>`)
+          .join('') +
+        '</select>';
+      note = `<div class="zDupNote map-warn" data-field="${f}" style="display:none;margin-top:4px;"></div>`;
+    } else {
+      inSpira = '<span class="muted">not in Spira — will be created</span>';
+      const auto = TYPE_LABEL[c.suggestedType] || c.suggestedType;
+      control =
+        `<select class="zType" data-field="${f}" aria-label="Import ${f} as">` +
+        `<option value="auto" selected>Auto (${escapeHtml(auto)})</option>` +
+        '<option value="text">Free text</option><option value="list">Select</option>' +
+        '<option value="multilist">Multi-select</option></select>';
+    }
+    const multi = c.multiValuedInData ? ' <span class="muted">· several per test case</span>' : '';
+    return `<tr><td>${escapeHtml(c.sourceName)}</td><td>${inSpira}</td>` +
+      `<td>${c.valueCount}${multi}</td><td>${control}${note}</td></tr>`;
+  }).join('');
+  return '<table><thead><tr><th>Zephyr field</th><th>Spira field</th><th>Distinct values</th><th>Import as</th></tr></thead>' +
+    `<tbody>${rows}</tbody></table>` +
+    '<p class="muted" style="margin-top:6px;"><em>Free text</em> keeps values exactly as typed. <em>Select</em> and ' +
+    '<em>Multi-select</em> give users a fixed list of values. Spira can\'t change the type of a field that already exists, ' +
+    'so choosing a different type for one creates a <strong>new field</strong> next to it. ' +
+    'Type changes are made by <em>Apply to Spira now</em>, not by the downloaded file.</p>';
+}
+
+// Explains, under the dropdown, what choosing another type for an existing field does.
+function wireFieldChoices() {
+  document.querySelectorAll('.zType[data-existing]').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const note = [...document.querySelectorAll('.zDupNote')].find((n) => n.dataset.field === sel.dataset.field);
+      if (!note) return;
+      if (sel.value === 'auto') { note.style.display = 'none'; note.textContent = ''; return; }
+      const newName = sel.selectedOptions[0].dataset.newname;
+      note.textContent =
+        `Creates a new field "${newName}". The product will then have two similar fields: ` +
+        `"${sel.dataset.base}" stays as it is, and values from this bundle go to "${newName}".`;
+      note.style.display = 'block';
+    });
+  });
 }
 
 // Renders the field-mapping summary as a collapsed boxout. Each row is a source
@@ -499,44 +592,12 @@ function renderPlan(plan, opts) {
 
   // Zephyr provisioner section — only when the bundle references template gaps.
   const zp = $('zephyrProvisioner');
-  if (opts.hasGaps) { zp.classList.remove('hidden'); }
+  const choices = plan.fieldChoices || [];
+  // Shown whenever there's something to decide: custom field types, or template gaps.
+  if (opts.hasGaps || choices.length || (plan.missingComponents || []).length) { zp.classList.remove('hidden'); }
   else { zp.classList.add('hidden'); $('zProvResult').innerHTML = ''; }
-
-  // Per-field list-vs-multi-select choice for the export. Defaults come from the
-  // data (comma-separated values) or from the template (already multi-select).
-  const fields = plan.provisionerFields || [];
-  $('zProvFields').innerHTML = fields.length
-    ? '<table><thead><tr><th>Field</th><th>Values to add</th><th>Multi-select</th></tr></thead><tbody>' +
-      fields.map((f) => {
-        let typeCell;
-        if (f.kind === 'new') {
-          // A field that doesn't exist yet: the user picks how it's created.
-          const label = { text: 'free text', list: 'select list', multilist: 'multi-select' }[f.suggestedType] || f.suggestedType;
-          typeCell =
-            `<select class="zType" data-field="${escapeAttr(f.name)}" aria-label="Type for ${escapeAttr(f.name)}">` +
-            `<option value="auto" selected>Auto (${escapeHtml(label)})</option>` +
-            '<option value="text">Free text</option>' +
-            '<option value="list">Select list</option>' +
-            '<option value="multilist">Multi-select list</option>' +
-            '</select>';
-        } else if (f.existingSingleSelect && f.multiValued) {
-          // Existing single-select, but the source has several values per item.
-          // Spira can't change a field's type via the API.
-          typeCell = '<span class="map-warn" title="Spira can\'t convert an existing field\'s type via the API">single-select — needs manual toggle</span>';
-        } else if (f.existingSingleSelect) {
-          typeCell = '<span class="muted">existing single-select</span>';
-        } else {
-          typeCell = '<span class="muted">existing multi-select</span>';
-        }
-        return `<tr><td>${escapeHtml(f.name)}${f.kind === 'new' ? ' <span class="muted">(new)</span>' : ''}</td>` +
-          `<td>${f.valueCount}</td><td>${typeCell}</td></tr>`;
-      }).join('') +
-      '</tbody></table>' +
-      '<p class="muted" style="margin-top:6px;">For new fields, choose <em>Free text</em> to keep the source values exactly as typed, ' +
-      'or a list type to give users a controlled set of values. Existing fields keep their current type — ' +
-      'Spira can\'t change it through the API.</p>'
-    : '';
-
+  $('zProvFields').innerHTML = renderFieldChoices(choices);
+  wireFieldChoices();
   const vKind = plan.validationErrors > 0 ? 'err' : 'ok';
   const extras = [];
   if (typeof plan.inlineImages === 'number') extras.push(`${plan.inlineImages} inline images`);
