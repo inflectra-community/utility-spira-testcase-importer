@@ -63,6 +63,14 @@ import {
   syncLinkPlan,
   type CreatedTestSetLinks,
 } from '../importer/link-plan.js';
+import {
+  applyLookupChoices,
+  captureLookupSources,
+  findUnmatchedLookups,
+  lookupOptions,
+  parseLookupChoices,
+  type LookupSources,
+} from '../importer/lookup-choices.js';
 import type { SpiraConfig } from '../types/config.js';
 import type { TransformedTestCase } from '../types/transform.js';
 import type { ZephyrBundleResult } from '../parser/zephyr-bundle.js';
@@ -86,6 +94,8 @@ interface ParsedSession {
   zephyrGaps?: ZephyrGapAnalysis;
   /** Field redirects in force when this was parsed (JSON), to detect a stale parse. */
   redirectSnapshot?: string;
+  /** Source priority/status per test case, for the user's choices on unmatched values. */
+  lookupSources?: LookupSources;
   warnings: string[];
 }
 let currentSession: ParsedSession | null = null;
@@ -485,8 +495,10 @@ export function createServer() {
       // strips _zephyrMeta / named custom properties.
       const gaps = analyzeZephyrGaps(bundle.testCases, metadata);
       const sourceMapping = buildSourceMapping(bundle, metadata);
+      const lookupSources = captureLookupSources(bundle.testCases);
 
       const warnings = resolveZephyrMetadata(bundle.testCases, metadata);
+      const unmatchedLookups = findUnmatchedLookups(bundle.testCases, lookupSources);
       for (const m of redirected.missing) {
         warnings.unshift(
           `"${m.source}" was set to go to replacement field "${m.target}", which isn't in Spira yet (create it in Administration → Custom Properties) — using normal matching for now.`,
@@ -513,6 +525,7 @@ export function createServer() {
         warnings,
         zephyrGaps: gaps,
         redirectSnapshot: JSON.stringify(redirects),
+        lookupSources,
       };
 
       const hasGaps = gaps.newProperties.length > 0 || gaps.missingListValues.length > 0;
@@ -558,6 +571,12 @@ export function createServer() {
         hasGaps,
         plan: {
           fieldChoices,
+          // Priority/status values with no match in the template. The user picks a
+          // Spira value for each (or leaves it blank); sent back with the import.
+          lookupChoices: {
+            unmatched: unmatchedLookups,
+            options: lookupOptions(metadata),
+          },
           // Fields the export would provision, with the data-driven multi-select default,
           // so the UI can offer a per-field "Multi-select" choice before generating.
           provisionerFields: [
@@ -998,7 +1017,17 @@ export function createServer() {
         pathSeparator: '/',
       });
 
-      const importResult = await engine.import(session.testCases, {
+      // The user's picks for priority/status values the template doesn't have.
+      let toImport = session.testCases;
+      if (session.lookupSources) {
+        const picked = applyLookupChoices(
+          session.testCases, session.lookupSources, parseLookupChoices(req.query.lookups), session.metadata,
+        );
+        toImport = picked.testCases;
+        if (picked.applied > 0) send('phase', { message: `Applied your priority/status choices to ${picked.applied} value(s)` });
+      }
+
+      const importResult = await engine.import(toImport, {
         dryRun,
         onProgress: (current, total, item) => send('progress', { current, total, item }),
       });

@@ -616,6 +616,40 @@ function renderFieldMapping(rows) {
     `</div></details>`;
 }
 
+// Priority/status values the Spira template doesn't have. The user picks a
+// Spira value for each, or leaves it blank. Sent with the import as `lookups`.
+const LOOKUP_LABEL = { priority: 'Priority', status: 'Status' };
+
+function renderLookupChoices(lc) {
+  const el = $('planLookups');
+  const unmatched = (lc && lc.unmatched) || {};
+  const rows = ['priority', 'status'].flatMap((kind) => (unmatched[kind] || []).map((u) => {
+    const opts = ((lc.options || {})[kind] || [])
+      .map((o) => `<option value="${o.id}">${escapeHtml(o.name)}</option>`).join('');
+    return `<tr><td>${LOOKUP_LABEL[kind]}</td><td>${escapeHtml(u.source)}</td><td>${u.count}</td>` +
+      `<td><select class="zLookup" data-kind="${kind}" data-source="${escapeAttr(u.source)}" ` +
+      `aria-label="${LOOKUP_LABEL[kind]} for ${escapeAttr(u.source)}">` +
+      `<option value="" selected>Leave blank</option>${opts}</select></td></tr>`;
+  }));
+  if (!rows.length) { el.innerHTML = ''; return; }
+  el.innerHTML =
+    `<div class="status warn" style="margin-top:8px;">` +
+    `<strong>Some Zephyr values aren't in this product's template.</strong> ` +
+    `Choose a Spira value for each, or leave it blank. To keep the Zephyr name instead, add it in ` +
+    `Spira's template administration, then parse again.` +
+    `<table style="margin-top:6px;"><thead><tr><th>Field</th><th>Zephyr value</th><th>Test cases</th><th>Import as</th></tr></thead>` +
+    `<tbody>${rows.join('')}</tbody></table></div>`;
+}
+
+function chosenLookups() {
+  const out = {};
+  document.querySelectorAll('.zLookup').forEach((sel) => {
+    if (!sel.value) return;
+    (out[sel.dataset.kind] = out[sel.dataset.kind] || {})[sel.dataset.source] = Number(sel.value);
+  });
+  return out;
+}
+
 function renderPlan(plan, opts) {
   opts = opts || {};
   $('planCard').classList.remove('hidden');
@@ -649,6 +683,8 @@ function renderPlan(plan, opts) {
       `<span class="muted">Use <em>Apply to Spira now</em> below to create them, or add them under ` +
       `Administration → Components, then re-parse so they resolve.</span></div>`;
   }
+
+  renderLookupChoices(plan.lookupChoices);
 
   // Source → Spira property correspondence for the whole bundle.
   renderSourceMapping(plan.sourceMapping || []);
@@ -715,7 +751,8 @@ function runImport(dryRun) {
   $('dryRunBtn').disabled = true;
 
   const logLine = (s) => { const l = $('log'); l.textContent += s + '\n'; l.scrollTop = l.scrollHeight; };
-  const es = new EventSource(`/api/import?dryRun=${dryRun}`);
+  const lookups = encodeURIComponent(JSON.stringify(chosenLookups()));
+  const es = new EventSource(`/api/import?dryRun=${dryRun}&lookups=${lookups}`);
 
   es.addEventListener('phase', (e) => logLine('» ' + JSON.parse(e.data).message));
   es.addEventListener('progress', (e) => {

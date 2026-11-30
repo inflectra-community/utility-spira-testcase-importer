@@ -106,7 +106,7 @@ The tool auto-detects the source format based on what you point it at:
 1. Authenticates against your Spira instance
 2. Fetches template metadata
 3. Parses all `testcases/*.json` files from the bundle
-4. Resolves Zephyr field names (priority, status, component, custom properties) to Spira IDs via fuzzy matching
+4. Resolves Zephyr field names (priority, status, component, custom properties) to Spira IDs via fuzzy matching. In the web UI, a priority or status the template doesn't have (e.g. "Must Have") gets a dropdown: pick a Spira value for it or leave it blank. The CLI leaves it blank and warns.
 5. Validates and shows a summary for approval
 6. Imports test cases, test steps, and folders
 7. Uploads inline image attachments
