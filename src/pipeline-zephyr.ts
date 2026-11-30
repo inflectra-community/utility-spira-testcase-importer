@@ -595,6 +595,10 @@ export function resolveZephyrMetadata(
           continue;
         }
 
+        // An empty source value means "not set": drop it. Passing "" on to a
+        // list field stored it as list entry 0, which doesn't exist.
+        if (cp.value == null || (typeof cp.value === 'string' && cp.value.trim() === '')) continue;
+
         // Find the custom property definition by name (fuzzy)
         const cpDef = fuzzyMatchName(
           cpName,

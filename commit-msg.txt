@@ -1,0 +1,5 @@
+fix: drop empty Zephyr custom values instead of storing list entry 0
+
+An empty Zephyr value became Number('') = 0 and was sent as IntegerListValue [0].
+resolveZephyrMetadata now skips empty/whitespace values, and the serializer
+only accepts positive integer list value IDs.

@@ -93,6 +93,14 @@ describe('serializeCustomProperty', () => {
     expect(r.IntegerListValue).toEqual([1, 2]);
   });
 
+  it('never sends an empty string or 0 as a list value ID', () => {
+    expect(valueFields(serializeCustomProperty(val(''), def(7)))).toEqual([]);
+    expect(valueFields(serializeCustomProperty(val(''), def(6)))).toEqual([]);
+    expect(valueFields(serializeCustomProperty(val(0), def(7)))).toEqual([]);
+    const r = serializeCustomProperty(val([0, 4, '' ] as unknown as CustomPropertyValue['value']), def(7));
+    expect(r.IntegerListValue).toEqual([4]);
+  });
+
   it('User (8) → IntegerValue', () => {
     const r = serializeCustomProperty(val(3), def(8));
     expect(r.IntegerValue).toBe(3);

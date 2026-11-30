@@ -77,7 +77,7 @@ export function serializeCustomProperty(
     // List (6) → IntegerValue (single-select list uses IntegerValue, not IntegerListValue)
     case 6: {
       const numVal = Number(propertyValue.value);
-      if (isNaN(numVal)) {
+      if (!isListValueId(numVal)) {
         // Value couldn't be resolved to an ID — skip this property
         return result; // Returns just PropertyNumber with no value field
       }
@@ -88,12 +88,12 @@ export function serializeCustomProperty(
     // MultiList (7) → IntegerListValue
     case 7: {
       if (Array.isArray(propertyValue.value)) {
-        const nums = propertyValue.value.map(Number).filter(n => !isNaN(n));
+        const nums = propertyValue.value.map(Number).filter(isListValueId);
         if (nums.length === 0) return result;
         result.IntegerListValue = nums;
       } else {
         const numVal = Number(propertyValue.value);
-        if (isNaN(numVal)) return result;
+        if (!isListValueId(numVal)) return result;
         result.IntegerListValue = [numVal];
       }
       break;
@@ -111,4 +111,9 @@ export function serializeCustomProperty(
   }
 
   return result;
+}
+
+/** Spira list value IDs are positive integers. Number('') is 0, which isn't one. */
+function isListValueId(n: number): boolean {
+  return Number.isInteger(n) && n > 0;
 }

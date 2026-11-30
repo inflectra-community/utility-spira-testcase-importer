@@ -258,6 +258,18 @@ describe('resolveZephyrMetadata — multi-value custom properties', () => {
     expect(tcs[0].customProperties[0]).toEqual({ propertyNumber: 5, value: [101, 102, 103] });
   });
 
+  it('drops an empty or whitespace source value instead of sending it', () => {
+    const tcs = [
+      zephyrTc('T1', [{ name: 'Country Code', value: '' }]),
+      zephyrTc('T2', [{ name: 'Country Code', value: '   ' }]),
+    ];
+    const warnings = resolveZephyrMetadata(tcs, multiListMetadata());
+
+    expect(warnings).toHaveLength(0);
+    expect(tcs[0].customProperties).toHaveLength(0);
+    expect(tcs[1].customProperties).toHaveLength(0);
+  });
+
   it('resolves a single value to a one-element array for a multi-select list', () => {
     const tcs = [zephyrTc('T1', [{ name: 'Country Code', value: 'HU' }])];
     resolveZephyrMetadata(tcs, multiListMetadata());
