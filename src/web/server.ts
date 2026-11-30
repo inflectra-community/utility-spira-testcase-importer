@@ -1196,7 +1196,20 @@ export function createServer() {
 
 export function startServer(port = Number(process.env.WEB_PORT ?? 4321)) {
   const app = createServer();
-  app.listen(port, () => {
+  // Express 5 calls this callback with an error (e.g. port already in use)
+  // instead of throwing. Ignoring it printed the "running" line and then quietly
+  // exited, leaving whatever server already held the port answering requests.
+  const server = app.listen(port, (err?: Error) => {
+    if (err) return fail(err);
     process.stdout.write(`\n  Spira Importer UI → http://localhost:${port}\n\n`);
   });
+  server.on('error', fail);
+
+  function fail(err: Error & { code?: string }) {
+    const msg = err.code === 'EADDRINUSE'
+      ? `Port ${port} is already in use — another importer server is probably running. Stop it first, or set WEB_PORT to use a different port.`
+      : `Could not start the web server: ${err.message}`;
+    process.stderr.write(`\n  ✗ ${msg}\n\n`);
+    process.exit(1);
+  }
 }

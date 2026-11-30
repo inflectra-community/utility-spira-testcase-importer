@@ -100,6 +100,26 @@ describe('applyProvisioning', () => {
     ]);
   });
 
+  it('reuses an existing list when Spira returns the raw list object (the real response shape)', async () => {
+    const client = mockClient({
+      getCustomLists: vi.fn().mockResolvedValue([{ customListId: 89, name: 'Country Code' }]),
+      // What GET /custom-lists/{id} actually returns: the list object, not an array.
+      getCustomListValues: vi.fn().mockResolvedValue({
+        CustomPropertyListId: 89, Name: 'Country Code', Values: [{ CustomPropertyValueId: 1, Name: 'DE', Active: true }],
+      } as any),
+    });
+    const res = await applyProvisioning(client, {
+      metadata: metadata(),
+      gaps: gaps({ newProperties: [{ name: 'Country Code', uniqueValues: ['DE', 'HU', 'CH'], rowCount: 6, multiValued: true }] }),
+      fieldTypes: { 'Country Code': 'multilist' },
+    }, logger);
+
+    expect(res.warnings).toEqual([]);
+    expect(client.createCustomList).not.toHaveBeenCalled();
+    expect(client.addCustomListValues).toHaveBeenCalledWith(89, ['CH', 'HU']);
+    expect(res.manualFields[0]).toMatchObject({ fieldName: 'Country Code', type: 'multilist', listId: 89 });
+  });
+
   it('reuses an existing list with the same name instead of creating a second one', async () => {
     const client = mockClient({
       getCustomLists: vi.fn().mockResolvedValue([{ customListId: 70, name: 'region' }]),

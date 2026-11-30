@@ -115,6 +115,15 @@ const TYPE_LIST = 6;
 const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 /**
+ * GET /custom-lists/{id} returns the whole list object ({ Name, Values: [...] }),
+ * not an array, despite the client's type. Accept either, normalised.
+ */
+function listValuesOf(raw: unknown): Array<{ name: string; active: boolean }> {
+  const items: any[] = Array.isArray(raw) ? raw : ((raw as any)?.Values ?? (raw as any)?.values ?? []);
+  return items.map(v => ({ name: v?.Name ?? v?.name ?? '', active: v?.Active ?? v?.active ?? true }));
+}
+
+/**
  * Applies the gap analysis to the connected Spira product.
  * Callers should re-fetch metadata and re-run gap analysis afterwards. Errors
  * are captured as warnings rather than failing the whole run.
@@ -147,7 +156,7 @@ export async function applyProvisioning(
     lists ??= await client.getCustomLists();
     const existing = lists.find(l => sameName(l.name, name));
     if (existing) {
-      const have = await client.getCustomListValues(existing.customListId);
+      const have = listValuesOf(await client.getCustomListValues(existing.customListId));
       const missing = values.filter(v => !matchListValue(v, have, x => x.name, x => x.active));
       if (missing.length) {
         await client.addCustomListValues(existing.customListId, missing);
