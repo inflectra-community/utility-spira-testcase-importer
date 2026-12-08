@@ -20,6 +20,7 @@ import express, { type Request, type Response } from 'express';
 import multer from 'multer';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { checkRequestOrigin, resolveInside, restoreMaskedKeys } from './security.js';
 import { loadSettings, saveSettings, isConfigured, maskedSettings, type AppSettings } from './settings.js';
 import { createLogger } from '../logger/index.js';
 import { createSpiraClient, type SpiraApiClient } from '../spira/client.js';
@@ -279,8 +280,28 @@ export async function resolveProvisionerNames(
   return { programName, productName };
 }
 
-export function createServer() {
+/** Resolve a client-supplied name inside the input folder, or null if it escapes it. */
+export function resolveInputPath(name: unknown): string | null {
+  return resolveInside(INPUT_DIR, name);
+}
+
+export function createServer(port = Number(process.env.WEB_PORT ?? 4321)) {
   const app = express();
+  app.use((req, res, next) => {
+    const error = checkRequestOrigin({
+      method: req.method,
+      path: req.path,
+      host: req.headers.host,
+      origin: req.headers.origin,
+      port,
+      hostOverride: !!process.env.WEB_HOST,
+    });
+    if (error) {
+      res.status(403).json({ ok: false, error });
+      return;
+    }
+    next();
+  });
   app.use(express.json());
   app.use(express.static(PUBLIC_DIR));
 
@@ -298,8 +319,7 @@ export function createServer() {
     const incoming = req.body as AppSettings;
     const current = loadSettings();
     // Preserve existing secrets if the client sent back the mask.
-    if (incoming.spira?.apiKey === '********') incoming.spira.apiKey = current.spira.apiKey;
-    if (incoming.llm?.apiKey === '********') incoming.llm.apiKey = current.spira.apiKey;
+    restoreMaskedKeys(incoming, current);
     saveSettings(incoming);
     res.json({ ok: true });
   });
@@ -376,9 +396,15 @@ export function createServer() {
       return;
     }
     // Multer gives a random name; restore the original filename.
-    const dest = path.join(INPUT_DIR, file.originalname);
+    const safeName = path.basename(file.originalname);
+    const dest = resolveInputPath(safeName);
+    if (!dest || safeName === '' || safeName === '.' || safeName === '..') {
+      fs.rmSync(file.path, { force: true });
+      res.status(400).json({ ok: false, error: 'Invalid file name.' });
+      return;
+    }
     fs.renameSync(file.path, dest);
-    res.json({ ok: true, name: file.originalname });
+    res.json({ ok: true, name: safeName });
   });
 
   // ── Parse + validate (Zephyr bundle) ────────────────────────────────────────
@@ -389,7 +415,11 @@ export function createServer() {
       return;
     }
     const { name } = req.body as { name: string };
-    const sourcePath = path.join(INPUT_DIR, name);
+    const sourcePath = resolveInputPath(name);
+    if (!sourcePath) {
+      res.status(400).json({ ok: false, error: 'Invalid file name.' });
+      return;
+    }
     if (!fs.existsSync(sourcePath)) {
       res.status(404).json({ ok: false, error: `Not found: ${name}` });
       return;
@@ -1224,11 +1254,13 @@ export function createServer() {
 }
 
 export function startServer(port = Number(process.env.WEB_PORT ?? 4321)) {
-  const app = createServer();
+  const app = createServer(port);
+  // Loopback only by default; WEB_HOST opts into other interfaces (there is no login).
+  const host = process.env.WEB_HOST || '127.0.0.1';
   // Express 5 calls this callback with an error (e.g. port already in use)
   // instead of throwing. Ignoring it printed the "running" line and then quietly
   // exited, leaving whatever server already held the port answering requests.
-  const server = app.listen(port, (err?: Error) => {
+  const server = app.listen(port, host, (err?: Error) => {
     if (err) return fail(err);
     process.stdout.write(`\n  Spira Importer UI → http://localhost:${port}\n\n`);
   });

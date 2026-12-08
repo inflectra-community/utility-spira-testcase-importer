@@ -222,6 +222,8 @@ The UI covers:
 
 The server is a thin layer over the same pipeline modules the CLI uses — the Excel mapping stage in particular is shared with the CLI via `src/core/excel-mapping.ts`, so the two never diverge. Set `WEB_PORT` to change the port (default `4321`).
 
+The server listens on 127.0.0.1 only by default, and rejects cross-origin requests and non-local Host headers. Set WEB_HOST (for example WEB_HOST=0.0.0.0) to listen on other interfaces. **Warning:** the web UI has no login, so anyone who can reach the port can read your settings and run imports. Only set WEB_HOST on a network you trust.
+
 The server loads a local `.env` on startup (for AWS keys etc.) and is launched with Node's `--use-system-ca` so it trusts your OS certificate store — needed behind TLS-intercepting antivirus or corporate proxies (otherwise Bedrock LLM calls fail certificate verification and Excel mapping silently falls back to heuristics-only). Requires Node 22+ for `--use-system-ca`.
 
 If port 4321 is already in use (often an older copy of the server still running), the server exits with a message saying so instead of starting. Stop the old one first, otherwise the browser keeps talking to the old build.
