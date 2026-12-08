@@ -161,3 +161,7 @@ data/link-plans/
 
 # Field redirects (local state: source field -> replacement field, per product)
 data/field-redirects/
+
+# Local tooling
+.agents/
+.vscode/
