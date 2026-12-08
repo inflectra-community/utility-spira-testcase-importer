@@ -47,16 +47,16 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@cucumber/cucumber": "^13.0.0",
+    "@cucumber/cucumber": "^13.3.0",
     "@cucumber/pretty-formatter": "^4.0.0",
     "@types/express": "^5.0.6",
     "@types/inquirer": "^9.0.10",
     "@types/multer": "^2.2.0",
-    "@types/node": "^26.1.0",
-    "fast-check": "^4.8.0",
+    "@types/node": "^26.6.11",
+    "fast-check": "^4.11.0",
     "ts-node": "^10.9.2",
-    "tsx": "^4.23.1",
-    "vitest": "^4.1.9"
+    "tsx": "^4.23.15",
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "archiver": "^8.0.0",
