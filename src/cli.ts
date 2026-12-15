@@ -36,6 +36,7 @@ program
   .option('--artifact-type <type>', `Artifact type to import: ${getSupportedArtifactTypes().join(', ')}`, 'test-case')
   .action(async (options) => {
     const logger = createLogger();
+    logger.info(`Node ${process.version}`);
 
     try {
       const cliArgs: CliArgs = {

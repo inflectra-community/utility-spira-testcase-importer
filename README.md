@@ -41,7 +41,7 @@ On later runs you only need `npm start`.
 
 ## Quick Start (developers / CLI)
 
-**Prerequisite:** Node.js **20.6+** (22 LTS recommended). The tool uses `--env-file`, native `fetch`, and `import.meta.dirname`, all of which require a recent Node.
+**Prerequisite:** Node.js **20.6+** (22 LTS recommended). The tool uses `--env-file`, native `fetch`, and `import.meta.dirname`, all of which require a recent Node. The `--use-system-ca` flag in the commands below (trusts your OS certificate store, needed behind corporate HTTPS inspection) requires **Node 22+**; on Node 20 drop that flag.
 
 ### 1. Install
 
@@ -76,15 +76,22 @@ Supported LLM providers: `bedrock` (AWS), `openai`, `anthropic`.
 ### 3. Run (dry-run first)
 
 ```bash
-node --env-file=.env dist/cli.js --dry-run
+node --use-system-ca --env-file=.env dist/cli.js --dry-run
 ```
 
 For multi-sheet workbooks, specify the sheet:
 
 ```bash
-node --env-file=.env dist/cli.js --sheet "Test Cases" --dry-run
+node --use-system-ca --env-file=.env dist/cli.js --sheet "Test Cases" --dry-run
 ```
 
+### Troubleshooting: "Network error connecting to Spira"
+
+The message now ends with the underlying reason (for example `fetch failed (ECONNRESET: read ECONNRESET)`) and, when the code is recognised, a hint. The same detail is written to the `import-log-<timestamp>.json` file, which is created in the folder you ran the command from (or the path given with `--log-file`). Look for the `Network error` entry and its `code` and `detail` fields. The first log line also records the Node version.
+
+- **ENOTFOUND / EAI_AGAIN:** the host name can't be resolved. Check `SPIRA_URL`, DNS, or whether a proxy is required.
+- **ECONNRESET, ECONNREFUSED, ETIMEDOUT, UND_ERR_CONNECT_TIMEOUT, EHOSTUNREACH, ENETUNREACH:** the connection was blocked or dropped, often by a corporate proxy or firewall. Node ignores the Windows proxy settings. On Node 24+ set `NODE_USE_ENV_PROXY=1` and `HTTPS_PROXY=http://host:port` (PowerShell: `$env:NODE_USE_ENV_PROXY=1; $env:HTTPS_PROXY='http://host:port'`).
+- **Certificate errors (UNABLE_TO_GET_ISSUER_CERT_LOCALLY, UNABLE_TO_VERIFY_LEAF_SIGNATURE, SELF_SIGNED_CERT_IN_CHAIN, DEPTH_ZERO_SELF_SIGNED_CERT, CERT_HAS_EXPIRED, ERR_TLS_CERT_ALTNAME_INVALID):** HTTPS is being inspected or the certificate isn't trusted. Run node with `--use-system-ca`.
 ### 4. What happens
 
 The tool auto-detects the source format based on what you point it at:
@@ -117,7 +124,7 @@ No heuristics or LLM needed — the Zephyr JSON is already structured.
 
 ```bash
 # Point at a Zephyr bundle directory (for a multi-project export, one project folder)
-node --env-file=.env dist/cli.js --source-file ./input/my-zephyr-bundle
+node --use-system-ca --env-file=.env dist/cli.js --source-file ./input/my-zephyr-bundle
 ```
 
 **Bundle layouts.** Two layouts are recognised:

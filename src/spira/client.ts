@@ -7,6 +7,7 @@
  */
 
 import type { Logger } from '../logger/index.js';
+import { formatNetworkError } from './network-error.js';
 import type { SpiraConfig } from '../types/config.js';
 import type {
   CustomPropertyDefinition,
@@ -184,9 +185,9 @@ export function createSpiraClient(config: SpiraConfig, logger: Logger): SpiraApi
     } catch (err) {
       const duration = Date.now() - startTime;
       logger.apiRequest(method, url, 0, duration);
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      logger.error(`Network error: ${errorMessage}`, { url, method });
-      throw new SpiraApiError(`Network error connecting to Spira: ${errorMessage}`, 0, url, method);
+      const { message, detail, code } = formatNetworkError('Network error connecting to Spira', err);
+      logger.error(message, { url, method, code, detail });
+      throw new SpiraApiError(message, 0, url, method);
     }
 
     const duration = Date.now() - startTime;
@@ -209,14 +210,9 @@ export function createSpiraClient(config: SpiraConfig, logger: Logger): SpiraApi
       } catch (err) {
         const retryDuration = Date.now() - retryStartTime;
         logger.apiRequest(method, url, 0, retryDuration);
-        const errorMessage = err instanceof Error ? err.message : String(err);
-        logger.error(`Network error on retry: ${errorMessage}`, { url, method });
-        throw new SpiraApiError(
-          `Network error connecting to Spira on retry: ${errorMessage}`,
-          0,
-          url,
-          method,
-        );
+        const { message, detail, code } = formatNetworkError('Network error connecting to Spira on retry', err);
+        logger.error(message, { url, method, code, detail });
+        throw new SpiraApiError(message, 0, url, method);
       }
 
       const retryDuration = Date.now() - retryStartTime;

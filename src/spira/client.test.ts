@@ -144,6 +144,24 @@ describe('createSpiraClient', () => {
       await expect(client.authenticate()).rejects.toThrow('Network error connecting to Spira');
     });
 
+    it('should include the nested cause code and a hint in the network error', async () => {
+      const err = new TypeError('fetch failed', {
+        cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+      });
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(err);
+
+      const client = createSpiraClient(config, mockLogger);
+      const thrown = await client.authenticate().catch((e: unknown) => e);
+
+      expect(thrown).toBeInstanceOf(SpiraApiError);
+      const msg = (thrown as SpiraApiError).message;
+      expect(msg).toContain('Network error connecting to Spira: fetch failed (ECONNRESET: read ECONNRESET)');
+      expect(msg).toContain('NODE_USE_ENV_PROXY=1');
+      const errorCall = mockLogger.calls.find((c) => c.method === 'error');
+      expect(errorCall?.args[1]).toMatchObject({ code: 'ECONNRESET' });
+      expect(JSON.stringify(errorCall?.args)).not.toContain('Authorization');
+    });
+
     it('should strip trailing slashes from baseUrl', async () => {
       const configWithSlash = createTestConfig({ baseUrl: 'https://spira.example.com///' });
       const mockResponse = {
