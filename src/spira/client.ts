@@ -118,6 +118,8 @@ export interface SpiraApiClient {
   createTestCase(testCase: CreateTestCaseRequest): Promise<{ TestCaseId: number }>;
   addTestSteps(testCaseId: number, steps: CreateTestStepRequest[]): Promise<void>;
   uploadDocument(document: Record<string, unknown>): Promise<{ DocumentId: number }>;
+  /** One page of the product's test sets (id, name). startingRow is 1-based. */
+  getTestSetsPage(startingRow: number, numberOfRows: number): Promise<Array<{ testSetId: number; name: string }>>;
   getTestSetFolders(): Promise<TestSetFolder[]>;
   createTestSetFolder(folder: CreateTestSetFolderRequest): Promise<TestSetFolder>;
   createTestSet(testSet: CreateTestSetRequest): Promise<{ TestSetId: number }>;
@@ -574,6 +576,24 @@ export function createSpiraClient(config: SpiraConfig, logger: Logger): SpiraApi
   }
 
   /**
+   * One page of test sets.
+   * GET /projects/{project_id}/test-sets?starting_row=&number_of_rows=
+   */
+  async function getTestSetsPage(
+    startingRow: number,
+    numberOfRows: number,
+  ): Promise<Array<{ testSetId: number; name: string }>> {
+    const raw = await request<any[]>(
+      'GET',
+      `/projects/${config.projectId}/test-sets?starting_row=${startingRow}&number_of_rows=${numberOfRows}`,
+    );
+    return (raw ?? []).map(t => ({
+      testSetId: t.TestSetId ?? t.testSetId,
+      name: t.Name ?? t.name ?? '',
+    }));
+  }
+
+  /**
    * Retrieves all test case folders in the project.
    */
   async function getTestFolders(): Promise<TestCaseFolder[]> {
@@ -760,6 +780,7 @@ export function createSpiraClient(config: SpiraConfig, logger: Logger): SpiraApi
     createTestCase,
     addTestSteps,
     uploadDocument,
+    getTestSetsPage,
     getTestSetFolders,
     createTestSetFolder,
     createTestSet,

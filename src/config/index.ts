@@ -29,6 +29,8 @@ export interface CliArgs {
   dryRun?: boolean;
   logFile?: string;
   rootFolder?: string;
+  /** Zephyr CLI: continue even when the template is missing fields/lists/components. */
+  allowGaps?: boolean;
 }
 
 /**
@@ -67,6 +69,7 @@ export function loadConfig(cliArgs: CliArgs): ImporterConfig {
     dryRun: cliArgs.dryRun ?? false,
     logFile: cliArgs.logFile,
     rootFolder: cliArgs.rootFolder ?? (process.env.ROOT_FOLDER || undefined),
+    allowGaps: cliArgs.allowGaps ?? false,
   };
 
   // Validate with Zod schemas

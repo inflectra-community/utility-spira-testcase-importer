@@ -650,6 +650,26 @@ function chosenLookups() {
   return out;
 }
 
+// Wording for test cases / Test Sets that already exist in the product.
+function duplicatesHtml(dup, wouldSkip) {
+  if (!dup) return '';
+  let html = '';
+  if (dup.nothingToDo) {
+    return `<br><strong>This bundle looks already imported into product ${dup.productId}; nothing to do.</strong>`;
+  }
+  if (dup.skippedCount) {
+    html += `<br>${dup.skippedCount} test case(s) already exist in this product and ${wouldSkip ? 'would be' : 'were'} skipped`;
+    if (dup.sample && dup.sample.length) {
+      html += `<br><span class="muted">${dup.sample.map(escapeHtml).join('<br>')}</span>`;
+    }
+  }
+  if (dup.testSetsSkipped && dup.testSetsSkipped.length) {
+    html += `<br>${dup.testSetsSkipped.length} test set(s) already exist in this product and ${wouldSkip ? 'would be' : 'were'} skipped: ` +
+      dup.testSetsSkipped.map(escapeHtml).join(', ');
+  }
+  return html;
+}
+
 function renderPlan(plan, opts) {
   opts = opts || {};
   $('planCard').classList.remove('hidden');
@@ -672,6 +692,12 @@ function renderPlan(plan, opts) {
     `Validation: ${plan.validationErrors} errors, ${plan.validationWarnings} warnings.` +
     (plan.warnings && plan.warnings.length ? `<br><span class="muted">${plan.warnings.length} resolution warning(s)</span>` : '') +
     `</div>`;
+
+  // Test cases already in this product are skipped on import (matched by [Source: KEY]).
+  if (plan.duplicates && (plan.duplicates.skippedCount || (plan.duplicates.testSetsSkipped || []).length)) {
+    $('planSummary').innerHTML +=
+      `<div class="status warn" style="margin-top:8px;">${duplicatesHtml(plan.duplicates, true).replace(/^<br>/, '')}</div>`;
+  }
 
   // Missing components can't be auto-provisioned — the admin must add them to
   // the Spira Components field manually. Call this out prominently.
@@ -767,6 +793,7 @@ function runImport(dryRun) {
     let html = `<div class="status ${d.failureCount ? 'warn' : 'ok'}">` +
       `${d.dryRun ? 'DRY RUN — ' : ''}${d.successCount}/${d.totalAttempted} test cases, ` +
       `${d.foldersCreated} folders, ${(d.durationMs / 1000).toFixed(1)}s.`;
+    html += duplicatesHtml(d.duplicates, d.dryRun);
     const doneSets = d.testSets || (d.testSet ? [d.testSet] : []);
     for (const ts of doneSets) {
       html += `<br>Test Set "${escapeHtml(ts.name)}": ${ts.membersAdded} members` +

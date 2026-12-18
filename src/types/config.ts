@@ -29,6 +29,8 @@ export const ImporterConfigSchema = z.object({
   dryRun: z.boolean(),
   logFile: z.string().optional(),
   rootFolder: z.string().optional(),
+  /** Zephyr CLI: import even when the template lacks fields/lists/components (values are dropped with warnings). */
+  allowGaps: z.boolean().optional(),
 });
 
 // --- TypeScript Interfaces (inferred from schemas) ---

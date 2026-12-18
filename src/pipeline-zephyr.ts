@@ -32,14 +32,47 @@ import { createTestSetFolderResolver } from './importer/test-set-folder-resolver
 import { syncLinkPlan, type CreatedTestSetLinks } from './importer/link-plan.js';
 import { applyFieldRedirects, loadFieldRedirects } from './importer/field-redirects.js';
 import { checkTemplateHealth, describeTemplateProblems } from './spira/template-health.js';
+import { evaluateGapGuard, type GapGuardDecision } from './importer/gap-guard.js';
+import {
+  loadExistingState, planDuplicates, buildKeyToTestCaseId,
+  skippedMessage, skippedListLines, skippedTestSetMessage, nothingToDoMessage,
+} from './importer/duplicates.js';
+
+/** Prints a titled box of plain-text lines in the CLI's box style. */
+function writeBox(stream: NodeJS.WriteStream, colour: string, title: string, lines: string[]): void {
+  const BOLD = '\x1b[1m';
+  const RESET = '\x1b[0m';
+  const width = 63;
+  stream.write(`\n${colour}${BOLD}┌${'─'.repeat(width)}┐${RESET}\n`);
+  stream.write(`${BOLD}│  ${title}${RESET}\n`);
+  stream.write(`├${'─'.repeat(width)}┤${RESET}\n`);
+  for (const line of lines) stream.write(`│${RESET}  ${line}\n`);
+  stream.write(`${BOLD}└${'─'.repeat(width)}┘${RESET}\n\n`);
+}
+
+function printGapGuard(decision: GapGuardDecision): void {
+  const DIM = '\x1b[2m';
+  const YELLOW = '\x1b[33m';
+  const RED = '\x1b[31m';
+  const RESET = '\x1b[0m';
+  if (decision.action === 'block') {
+    writeBox(process.stderr, RED, decision.headline, decision.lines);
+  } else if (decision.action !== 'none') {
+    writeBox(process.stdout, YELLOW, decision.headline, decision.lines);
+  }
+  for (const line of decision.info) process.stdout.write(`  ${DIM}${line}${RESET}\n`);
+  if (decision.info.length > 0) process.stdout.write('\n');
+}
 
 /**
  * Runs the Zephyr bundle import pipeline.
+ * Returns the process exit code: 0 normally, 1 when a real import is stopped
+ * because the template is missing fields/lists/components (see --allow-gaps).
  */
 export async function runZephyrPipeline(
   config: ImporterConfig,
   logger: Logger,
-): Promise<void> {
+): Promise<number> {
   // ANSI codes
   const DIM = '\x1b[2m';
   const BOLD = '\x1b[1m';
@@ -85,7 +118,7 @@ export async function runZephyrPipeline(
     logger.error(message);
     process.stderr.write(`\n❌ ${message}\n`);
     await logger.persist(config.logFile);
-    return;
+    return 0;
   }
 
   // Phase 2: Parse Zephyr Bundle
@@ -100,7 +133,7 @@ export async function runZephyrPipeline(
   if (bundleResult.testCases.length === 0) {
     logger.error('No test cases found in bundle.');
     process.stderr.write('\n❌ The bundle contains no test cases. Nothing to import.\n');
-    return;
+    return 0;
   }
 
   // Capture Zephyr key → sourceRowIndex BEFORE resolution (which deletes _zephyrMeta).
@@ -117,6 +150,25 @@ export async function runZephyrPipeline(
   for (const m of redirected.missing) {
     logger.warn(`"${m.source}" was set to go to replacement field "${m.target}", which isn't in Spira yet (create it in Administration → Custom Properties) — using normal matching for now.`);
   }
+
+  // Gap guard. The web UI can create missing fields, list values and components;
+  // the CLI cannot, and importing without them drops those values from every
+  // test case. Analysed BEFORE resolution, which strips the data it needs.
+  const gaps = analyzeZephyrGaps(bundleResult.testCases, metadata);
+  const guard = evaluateGapGuard({
+    gaps,
+    dryRun: config.dryRun,
+    allowGaps: config.allowGaps ?? false,
+    productId: config.spira.projectId,
+  });
+  printGapGuard(guard);
+  if (guard.action === 'block') {
+    logger.error(guard.headline);
+    for (const line of guard.lines) logger.error(line);
+    await logger.persist(config.logFile);
+    return 1;
+  }
+  if (guard.action !== 'none') logger.warn(guard.headline);
 
   // Phase 3: Resolve Zephyr names to Spira IDs
   logger.info('Phase 3: Resolving Zephyr field values to Spira IDs...');
@@ -144,18 +196,45 @@ export async function runZephyrPipeline(
   logger.info(`Validation: ${validationResult.stats.validTestCases}/${validationResult.stats.totalTestCases} valid, ` +
     `${validationResult.stats.errorCount} errors, ${validationResult.stats.warningCount} warnings`);
 
+  // Duplicate check: skip test cases (and Test Sets) already in this product.
+  // Matches on the [Source: KEY] tag; reads only (GET).
+  logger.info('Reading existing test cases and test sets to detect duplicates...');
+  const existing = await loadExistingState(spiraClient);
+  const dup = planDuplicates({
+    testCases: bundleResult.testCases,
+    keyToRowIndex,
+    testSets: bundleResult.testSets,
+    existing,
+  });
+  const importable = dup.toImport;
+  if (dup.skipped.length > 0) {
+    logger.info(skippedMessage(dup.skipped.length, config.dryRun));
+    process.stdout.write(`\n${YELLOW}${skippedMessage(dup.skipped.length, config.dryRun)}${RESET}\n`);
+    for (const line of skippedListLines(dup.skipped)) process.stdout.write(`  ${DIM}${line}${RESET}\n`);
+  }
+  if (dup.testSetsSkipped.length > 0) {
+    logger.info(skippedTestSetMessage(dup.testSetsSkipped, config.dryRun));
+    process.stdout.write(`\n${YELLOW}${skippedTestSetMessage(dup.testSetsSkipped, config.dryRun)}${RESET}\n`);
+  }
+  if (dup.nothingToDo) {
+    logger.info(nothingToDoMessage(config.spira.projectId));
+    process.stdout.write(`\n${GREEN}${nothingToDoMessage(config.spira.projectId)}${RESET}\n`);
+    await logger.persist(config.logFile);
+    return 0;
+  }
+
   // Display summary
   process.stdout.write(`\n${CYAN}${BOLD}┌─────────────────────────────────────────────────────────────┐${RESET}\n`);
   process.stdout.write(`${CYAN}${BOLD}│  Zephyr Bundle Import Summary                               │${RESET}\n`);
   process.stdout.write(`${CYAN}├─────────────────────────────────────────────────────────────┤${RESET}\n`);
-  process.stdout.write(`│  Test cases:        ${BOLD}${bundleResult.testCases.length}${RESET}\n`);
-  process.stdout.write(`│  Total test steps:  ${BOLD}${bundleResult.testCases.reduce((sum, tc) => sum + tc.testSteps.length, 0)}${RESET}\n`);
+  process.stdout.write(`│  Test cases:        ${BOLD}${importable.length}${RESET}${dup.skipped.length > 0 ? ' ${DIM}(' + dup.skipped.length + ' already exist, skipped)${RESET}' : ''}\n`);
+  process.stdout.write(`│  Total test steps:  ${BOLD}${importable.reduce((sum, tc) => sum + tc.testSteps.length, 0)}${RESET}\n`);
   process.stdout.write(`│  Inline images:     ${BOLD}${bundleResult.pendingAttachments.length}${RESET}\n`);
-  if (bundleResult.testSets.length === 1) {
-    const ts = bundleResult.testSets[0];
+  if (dup.testSetsToCreate.length === 1) {
+    const ts = dup.testSetsToCreate[0];
     process.stdout.write(`│  Test set:          ${BOLD}${ts.name.slice(0, 40)}${RESET} ${DIM}(${ts.memberKeys.length} members)${RESET}\n`);
-  } else if (bundleResult.testSets.length > 1) {
-    process.stdout.write(`│  Test sets:         ${BOLD}${bundleResult.testSets.length}${RESET} ${DIM}(one per cycle)${RESET}\n`);
+  } else if (dup.testSetsToCreate.length > 1) {
+    process.stdout.write(`│  Test sets:         ${BOLD}${dup.testSetsToCreate.length}${RESET} ${DIM}(one per cycle)${RESET}\n`);
   }
   process.stdout.write(`│  Validation:        ${validationResult.isValid ? GREEN + 'PASS' : RED + validationResult.stats.errorCount + ' errors'}${RESET}\n`);
 
@@ -171,9 +250,9 @@ export async function runZephyrPipeline(
 
   // List test cases
   process.stdout.write(`${CYAN}├─────────────────────────────────────────────────────────────┤${RESET}\n`);
-  for (const tc of bundleResult.testCases) {
-    const meta = (tc as any)._zephyrMeta;
-    const key = meta?.key ?? '?';
+  const keyByRow = new Map([...keyToRowIndex].map(([k, r]) => [r, k] as const));
+  for (const tc of importable) {
+    const key = keyByRow.get(tc.sourceRowIndex) ?? '?';
     const steps = tc.testSteps.length;
     process.stdout.write(`│  ${GREEN}${key}${RESET}  ${tc.name.slice(0, 40)}${tc.name.length > 40 ? '...' : ''} ${DIM}(${steps} steps)${RESET}\n`);
   }
@@ -182,7 +261,7 @@ export async function runZephyrPipeline(
   // Phase 5: Approval
   const approvalChoice = await select({
     message: validationResult.isValid
-      ? `Import ${bundleResult.testCases.length} test cases?`
+      ? `Import ${importable.length} test cases?`
       : `There are ${validationResult.stats.errorCount} validation errors. Proceed anyway?`,
     choices: [
       { name: config.dryRun ? 'Proceed (dry-run mode)' : 'Proceed with import', value: 'proceed' },
@@ -194,7 +273,7 @@ export async function runZephyrPipeline(
     logger.info('Import aborted by user.');
     process.stdout.write('\nImport aborted.\n');
     await logger.persist(config.logFile);
-    return;
+    return 0;
   }
 
   // Phase 6: Import
@@ -203,7 +282,7 @@ export async function runZephyrPipeline(
     process.stdout.write('\n🔍 DRY-RUN MODE: No data was sent to Spira.\n');
   }
 
-  logger.info(`Phase 6: ${config.dryRun ? 'Dry-run' : 'Importing'} ${bundleResult.testCases.length} test cases...`);
+  logger.info(`Phase 6: ${config.dryRun ? 'Dry-run' : 'Importing'} ${importable.length} test cases...`);
 
   const importEngine = createImportEngine({
     client: spiraClient,
@@ -213,7 +292,7 @@ export async function runZephyrPipeline(
     pathSeparator: '/',
   });
 
-  const importResult = await importEngine.import(bundleResult.testCases, {
+  const importResult = await importEngine.import(importable, {
     dryRun: config.dryRun,
     onProgress: (current, total, item) => {
       process.stdout.write(`\r  [${current}/${total}] ${item}`);
@@ -254,21 +333,18 @@ export async function runZephyrPipeline(
   // project may contain several cycles; each becomes its own Spira Test Set.
   const testSetResults: TestSetImportResult[] = [];
   const createdForLinks: CreatedTestSetLinks[] = [];
-  if (bundleResult.testSets.length > 0) {
+  if (dup.testSetsToCreate.length > 0) {
     // Build Zephyr key → created Spira test case ID.
     // In dry-run no test cases are created, so use the row index as a placeholder
     // ID purely to let the planner show which members (and order) would be mapped.
-    const keyToTestCaseId = new Map<string, number>();
-    for (const [key, rowIndex] of keyToRowIndex) {
-      if (config.dryRun) {
-        keyToTestCaseId.set(key, rowIndex); // placeholder — not a real Spira ID
-      } else {
-        const testCaseId = importResult.createdTestCases.get(rowIndex);
-        if (testCaseId !== undefined) {
-          keyToTestCaseId.set(key, testCaseId);
-        }
-      }
-    }
+    // Test cases skipped as duplicates map to their EXISTING id, so a partial
+    // earlier import can be completed by re-running.
+    const keyToTestCaseId = buildKeyToTestCaseId({
+      keyToRowIndex,
+      createdByRow: importResult.createdTestCases,
+      existingIdByKey: dup.existingIdByKey,
+      dryRun: config.dryRun,
+    });
 
     const existingTestSetFolders = config.dryRun ? [] : await spiraClient.getTestSetFolders();
     // Share one folder resolver across all sets so a shared folder path isn't
@@ -277,9 +353,9 @@ export async function runZephyrPipeline(
       ? undefined
       : createTestSetFolderResolver(spiraClient, existingTestSetFolders, logger, '/');
 
-    logger.info(`Phase 7.5: Creating ${bundleResult.testSets.length} Test Set(s)...`);
+    logger.info(`Phase 7.5: Creating ${dup.testSetsToCreate.length} Test Set(s)...`);
 
-    for (const testSet of bundleResult.testSets) {
+    for (const testSet of dup.testSetsToCreate) {
       const testSetResult = await importTestSet(
         { testSet, keyToTestCaseId },
         {
@@ -369,6 +445,12 @@ export async function runZephyrPipeline(
     const totalMembers = createdSets.reduce((n, r) => n + r.membersAdded, 0);
     process.stdout.write(`  Test sets:        ${GREEN}${BOLD}${createdSets.length}${RESET} (${totalMembers} member(s) total)\n`);
   }
+  if (dup.skipped.length > 0) {
+    process.stdout.write(`  Skipped (exist):  ${YELLOW}${BOLD}${dup.skipped.length}${RESET} ${DIM}(already in this product)${RESET}\n`);
+  }
+  if (dup.testSetsSkipped.length > 0) {
+    process.stdout.write(`  Test sets skipped: ${YELLOW}${BOLD}${dup.testSetsSkipped.length}${RESET} ${DIM}(already in this product)${RESET}\n`);
+  }
   process.stdout.write(`  Duration:         ${(importResult.duration / 1000).toFixed(1)}s\n`);
 
   if (importResult.failures.length > 0) {
@@ -385,6 +467,7 @@ export async function runZephyrPipeline(
 
   await logger.persist(config.logFile);
   logger.info(`Log persisted to: ${config.logFile ?? 'import-log-<timestamp>.json'}`);
+  return 0;
 }
 
 // --- Internal: Name-to-ID resolution ---

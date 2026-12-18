@@ -33,6 +33,10 @@ import { createDataTransformer } from '../transformer/index.js';
 import { createImportEngine } from '../importer/index.js';
 import { createMappingEngine } from '../mapping/engine.js';
 import { importTestSet } from '../importer/test-set-importer.js';
+import {
+  loadExistingState, planDuplicates, buildKeyToTestCaseId, summariseDuplicates,
+  type DuplicatePlan,
+} from '../importer/duplicates.js';
 import { createTestSetFolderResolver } from '../importer/test-set-folder-resolver.js';
 import { uploadAttachments, type PendingAttachment } from '../importer/attachment-handler.js';
 import {
@@ -545,6 +549,18 @@ export function createServer(port = Number(process.env.WEB_PORT ?? 4321)) {
 
       const validation = createValidationEngine().validate(bundle.testCases, metadata);
 
+      // Test cases / Test Sets already in this product (matched by [Source: KEY]).
+      // Best effort: a failed read must not block parsing; the import re-checks.
+      let duplicates: ReturnType<typeof summariseDuplicates> | null = null;
+      try {
+        const existing = await loadExistingState(client);
+        duplicates = summariseDuplicates(
+          planDuplicates({ testCases: bundle.testCases, keyToRowIndex, testSets: bundle.testSets, existing }),
+          s.spira.projectId,
+        );
+      } catch (err) {
+        logger.warn(`Could not check for existing test cases: ${err instanceof Error ? err.message : String(err)}`);
+      }
       currentSession = {
         format: 'zephyr',
         sourcePath,
@@ -633,6 +649,7 @@ export function createServer(port = Number(process.env.WEB_PORT ?? 4321)) {
             })),
           ],
           testCaseCount: bundle.testCases.length,
+          duplicates,
           stepCount: bundle.testCases.reduce((n, tc) => n + tc.testSteps.length, 0),
           inlineImages: bundle.pendingAttachments.length,
           validationErrors: validation.stats.errorCount,
@@ -1057,6 +1074,20 @@ export function createServer(port = Number(process.env.WEB_PORT ?? 4321)) {
         if (picked.applied > 0) send('phase', { message: `Applied your priority/status choices to ${picked.applied} value(s)` });
       }
 
+      // Skip test cases / Test Sets already in this product (Zephyr only).
+      let dupPlan: DuplicatePlan | undefined;
+      if (session.format === 'zephyr' && session.keyToRowIndex) {
+        send('phase', { message: 'Checking for test cases already in this product' });
+        const existing = await loadExistingState(client);
+        dupPlan = planDuplicates({
+          testCases: toImport,
+          keyToRowIndex: session.keyToRowIndex,
+          testSets: session.bundle?.testSets ?? [],
+          existing,
+        });
+        toImport = dupPlan.toImport;
+      }
+
       const importResult = await engine.import(toImport, {
         dryRun,
         onProgress: (current, total, item) => send('progress', { current, total, item }),
@@ -1101,17 +1132,15 @@ export function createServer(port = Number(process.env.WEB_PORT ?? 4321)) {
       // Test Sets created in this run, with any members that couldn't be linked yet.
       const createdForLinks: CreatedTestSetLinks[] = [];
       let linking: unknown;
-      const testSets = session.bundle?.testSets ?? [];
+      const testSets = dupPlan ? dupPlan.testSetsToCreate : (session.bundle?.testSets ?? []);
       if (testSets.length > 0 && session.keyToRowIndex) {
-        const keyToTestCaseId = new Map<string, number>();
-        for (const [key, rowIndex] of session.keyToRowIndex) {
-          if (dryRun) {
-            keyToTestCaseId.set(key, rowIndex);
-          } else {
-            const id = importResult.createdTestCases.get(rowIndex);
-            if (id !== undefined) keyToTestCaseId.set(key, id);
-          }
-        }
+        // Skipped duplicates map to their existing id so members still link.
+        const keyToTestCaseId = buildKeyToTestCaseId({
+          keyToRowIndex: session.keyToRowIndex,
+          createdByRow: importResult.createdTestCases,
+          existingIdByKey: dupPlan?.existingIdByKey ?? new Map(),
+          dryRun,
+        });
         // Resolve test-set folders once and reuse across all sets so cycles
         // sharing a folder path don't each recreate it.
         const existingFolders = dryRun ? [] : await client.getTestSetFolders();
@@ -1186,6 +1215,7 @@ export function createServer(port = Number(process.env.WEB_PORT ?? 4321)) {
         durationMs: importResult.duration,
         failures: importResult.failures.slice(0, 20),
         attachments: attachSummary,
+        duplicates: dupPlan ? summariseDuplicates(dupPlan, s.spira.projectId) : undefined,
         testSets: testSetSummaries,
         linking,
         // Back-compat: expose the first set under the old key too.

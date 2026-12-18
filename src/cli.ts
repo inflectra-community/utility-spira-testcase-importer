@@ -30,6 +30,7 @@ program
   .option('--llm-api-key <key>', 'LLM provider API key (env: LLM_API_KEY)')
   .option('--region <region>', 'AWS region for Bedrock provider (env: AWS_REGION)')
   .option('--dry-run', 'Validate and transform without importing to Spira', false)
+  .option('--allow-gaps', 'Zephyr: import even if the template is missing custom fields, list values or components (those values are left out)', false)
   .option('--log-file <path>', 'Custom log file output path')
   .option('--sheet <name>', 'Worksheet name to use (skips interactive selection)')
   .option('--root-folder <name>', 'Root folder for imported test cases (env: ROOT_FOLDER)')
@@ -52,6 +53,7 @@ program
         dryRun: options.dryRun,
         logFile: options.logFile,
         rootFolder: options.rootFolder,
+        allowGaps: options.allowGaps,
       };
 
       const config = loadConfig(cliArgs);
@@ -59,7 +61,8 @@ program
       // Auto-detect source format: Zephyr bundle (directory) vs Excel (file)
       if (isZephyrBundle(config.sourceFile)) {
         logger.info(`Detected Zephyr Scale bundle: ${config.sourceFile}`);
-        await runZephyrPipeline(config, logger);
+        const exitCode = await runZephyrPipeline(config, logger);
+        if (exitCode) process.exit(exitCode);
       } else {
         const strategy = createStrategy(options.artifactType);
         await runPipeline(config, logger, { strategy, sheetName: options.sheet });
