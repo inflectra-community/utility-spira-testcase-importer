@@ -227,7 +227,7 @@ export async function runZephyrPipeline(
   process.stdout.write(`\n${CYAN}${BOLD}┌─────────────────────────────────────────────────────────────┐${RESET}\n`);
   process.stdout.write(`${CYAN}${BOLD}│  Zephyr Bundle Import Summary                               │${RESET}\n`);
   process.stdout.write(`${CYAN}├─────────────────────────────────────────────────────────────┤${RESET}\n`);
-  process.stdout.write(`│  Test cases:        ${BOLD}${importable.length}${RESET}${dup.skipped.length > 0 ? ' ${DIM}(' + dup.skipped.length + ' already exist, skipped)${RESET}' : ''}\n`);
+  process.stdout.write(`│  Test cases:        ${BOLD}${importable.length}${RESET}${dup.skipped.length > 0 ? ` ${DIM}(${dup.skipped.length} already exist, skipped)${RESET}` : ''}\n`);
   process.stdout.write(`│  Total test steps:  ${BOLD}${importable.reduce((sum, tc) => sum + tc.testSteps.length, 0)}${RESET}\n`);
   process.stdout.write(`│  Inline images:     ${BOLD}${bundleResult.pendingAttachments.length}${RESET}\n`);
   if (dup.testSetsToCreate.length === 1) {
