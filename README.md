@@ -110,12 +110,12 @@ The tool auto-detects the source format based on what you point it at:
 
 #### Zephyr Scale Bundle (directory) — Direct Structural Mapping
 
-> **Web UI vs CLI.** Provisioning ("Apply to Spira now"), the **Import as** field-type choices, the priority/status dropdowns and the link-plan screen are **web UI features**. The CLI only imports. It **stops** when the template is missing custom fields, list values or components the bundle uses (add `--allow-gaps` to import anyway, leaving those values out), and it **skips test cases that already exist** in the product.
+> **Web UI vs CLI.** Both can provision the template: the web UI with "Apply to Spira now", the CLI with `--provision` (see [CLI provisioning](#cli-provisioning)). The web UI is the only place with the **Import as** dropdowns, the priority/status dropdowns and the link-plan screen; the CLI chooses field types with `--field-type` and leaves unmatched priority/status values blank. Without `--provision` the CLI **stops** when the template is missing custom fields, list values or components the bundle uses (add `--allow-gaps` to import anyway, leaving those values out), and it **skips test cases that already exist** in the product.
 
 1. Authenticates against your Spira instance
 2. Fetches template metadata and **refuses to continue if the template has a broken custom field** (see [Template health](#template-health))
 3. Parses the bundle's test cases and test cycles
-4. **CLI: checks the template for missing fields, list values and components** and stops if there are any (unless `--allow-gaps`). Priority/status mismatches never stop the import; they are reported and left blank
+4. **CLI: checks the template for missing fields, list values and components.** With `--provision` it creates them first; otherwise it stops if there are any (unless `--allow-gaps`). Priority/status mismatches never stop the import; they are reported and left blank
 5. Resolves Zephyr values (priority, status, component, custom fields) to Spira IDs
 6. Reads the product's existing test cases and test sets and **skips the ones already imported** (matched by the `[Source: KEY]` tag)
 7. Validates and shows a summary for approval
@@ -168,6 +168,33 @@ When the bundle needs things the template lacks, the web UI can add them directl
 
 If other products share the template, Apply stops and lists them; it only continues if you confirm. Alternatively, **Download structure file** exports the changes as a SpiraProvisioner file to apply yourself.
 
+##### CLI provisioning
+
+The web UI is slow on very large bundles, so the CLI can provision too. It uses the same code as "Apply to Spira now". Select / Multi-select fields are the one thing it cannot finish by itself (see the table above), so a first run on a new template normally takes two passes.
+
+**Typical first run** (PowerShell, from the repo folder):
+
+```powershell
+# 1. See what would be set up. Reads Spira, writes nothing.
+node --use-system-ca --env-file=.env dist/cli.js --source-file ".\input\my-zephyr-bundle" --dry-run --provision
+
+# 2. Set it up and import. Choose types for the fields you care about; the rest is inferred (auto).
+node --use-system-ca --env-file=.env dist/cli.js --source-file ".\input\my-zephyr-bundle" --provision `
+  --field-type "Transaction Code=select" --field-type "Country Code=multiselect" --field-type "Notes=text"
+```
+
+What `--provision` does, in order: checks the template, then creates missing text fields, custom lists, list values and components, prints what it created or reused, checks the template again, re-reads the template and carries on with the import. If there is nothing to provision it says so and imports.
+
+**When the CLI stops for a Select / Multi-select field.** Spira's API cannot attach a list to a field. The CLI creates (or reuses) the list with all values, then stops with a non-zero exit code and imports nothing. For each field it prints the field name, type, the list to select (name and id) and the admin link (`{baseUrl}/pt/{templateId}/Administration/CustomProperties.aspx?artifactTypeId=2`). An admin creates each field on that page, with that name and type, and picks that list. Then run **exactly the same command again**: lists are matched by name, existing fields are reused, text fields are not created twice, and the import continues.
+
+**Shared templates.** Fields and lists belong to the template. If other products use the same template, the CLI lists them and refuses. Add ``--confirm-shared`` once you accept that those products get the changes too.
+
+**Field types.** ``--field-type "<Zephyr field name>=<text|select|multiselect|auto>"`` can be repeated; names are matched ignoring case, and an unknown name lists the valid ones. As in the web UI, choosing a different type for a field that already exists in Spira creates a **replacement field** (`Country Code (Select)`) next to the original, and the choice is remembered per product in `data/field-redirects/`. The product then has two similar fields. Give the same ``--field-type`` choices again on a re-run.
+
+**Errors.** If Spira rejects a step, the CLI names it, stops before any test case is imported and exits non-zero. Nothing is rolled back beyond what Apply already does (a text field Spira stored wrongly is read back and deleted). Fix the cause and run again; what exists is reused.
+
+**Not covered.** Priority/status mismatches stay informational in the CLI (left blank, with a warning); use the web UI to map them.
+
 ##### Template health
 
 A custom field with a slot outside 1–30, or a Select/Multi-select field with no list attached, makes Spira unable to open *any* test case in the product. Imports (web and CLI) and Apply check for this first and refuse to run, naming the broken fields.
@@ -179,7 +206,7 @@ A test cycle can include test cases from another project (e.g. project B's cycle
 ##### Known limitations
 
 - **Duplicate detection matches on the `[Source: KEY]` tag** the importer writes into each test case description. Test cases created without that tag, or whose description was edited so the tag is gone, are not detected and are imported again. Test Sets are matched by name only. Excel imports have no tag and are never checked.
-- The CLI cannot provision or choose field types. Use the web UI, or `--allow-gaps` to import without the missing values.
+- CLI provisioning cannot create Select / Multi-select fields (an admin does, see [CLI provisioning](#cli-provisioning)).
 - The CLI has no priority/status dropdown (unmatched values are left blank).
 - No API rate limiting; very large exports may need to be split.
 
@@ -200,10 +227,13 @@ All options can be set via environment variables (see above) or CLI flags:
 | `--sheet` | — | Worksheet name (skips selection prompt) |
 | `--root-folder` | `ROOT_FOLDER` | Root folder path for all imported items |
 | `--dry-run` | — | Validate without importing. For Zephyr it also reports what is missing from the template and how many test cases would be skipped as already imported |
-| `--allow-gaps` | — | Zephyr only. Import even when the template lacks custom fields, list values or components (those values are left out). Without it the CLI stops before importing and points you to the web UI, which is the only place that can provision them |
+| `--allow-gaps` | — | Zephyr only. Import even when the template lacks custom fields, list values or components (those values are left out). Without it (and without `--provision`) the CLI stops before importing |
+| `--provision` | — | Zephyr only. Create the missing text fields, lists, list values and components in Spira, then import. Stops (exit 1, nothing imported) when an admin must create Select / Multi-select fields; re-run afterwards. With `--dry-run` it prints the plan and writes nothing |
+| `--field-type` | — | Zephyr, with `--provision`. `<Zephyr field name>=<text\|select\|multiselect\|auto>`, repeatable. Default `auto`. A different type for an existing field creates a replacement field |
+| `--confirm-shared` | — | Zephyr, with `--provision`. Allow changing a template that other products also use (they are listed and the CLI refuses without this) |
 | `--artifact-type` | — | `test-case` (default), future: `requirement` |
 
-> Provisioning, **Import as**, priority/status dropdowns and the link-plan UI are web UI only. The CLI imports only.
+> The **Import as** dropdowns, the priority/status dropdowns and the link-plan UI are web UI only. Provisioning works in both (CLI: `--provision`).
 
 > LLM settings (`--provider`, `--model`, `--region`, `--llm-api-key`) are only required for Excel imports. Zephyr bundle imports skip the LLM entirely.
 

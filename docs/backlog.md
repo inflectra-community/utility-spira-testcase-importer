@@ -13,7 +13,8 @@
 - **Web UI (Zephyr + Excel)** — Express server (`src/web/`) + single-page front end for settings, source selection/upload, plan review, and live (SSE) import progress. Both import paths work: Zephyr bundles (plan review + ordered Test Set) and Excel (worksheet selection → mapping review with editable value dropdowns and LLM feedback → validation plan). The Excel mapping stage is shared with the CLI via `src/core/excel-mapping.ts`.
 
 - **Duplicate detection on re-import (Zephyr)** — before importing, the product's test cases are read and any `[Source: KEY]` already present is skipped. Test Sets with an existing name are skipped; members of new Test Sets link to the existing test case. CLI and web UI; a dry run reports the counts. Excel imports are not covered (no source tag).
-- **CLI gap guard (Zephyr)** — a real CLI import stops when the template lacks fields, list values or components the web UI could provision, and points to the web UI. `--allow-gaps` overrides; `--dry-run` only warns.
+- **CLI gap guard (Zephyr)** — a real CLI import stops when the template lacks fields, list values or components, and points to `--provision` (or the web UI). `--allow-gaps` overrides; `--dry-run` only warns.
+- **CLI provisioning (Zephyr)** — `--provision` runs the same code as the web UI's Apply (`src/provisioner/zephyr-provision.ts`), for bundles too large for the web UI. `--field-type` chooses types per field, `--confirm-shared` allows a shared template, `--dry-run --provision` prints the plan and writes nothing. Select / Multi-select fields stop the run with the list and admin link; a re-run continues without duplicates.
 ## Planned Features (Next Iterations)
 
 ### 0. Zephyr import follow-ups
@@ -21,6 +22,7 @@
 
 - **API rate limiting / backoff** for large exports.
 - **Priority/status choice in the CLI** (the web UI has it; the CLI leaves unmatched values blank).
+- **CLI: Select / Multi-select field creation.** Still manual because Spira's API doesn't store the list binding. Revisit if a Spira release fixes it.
 
 ### A. Web UI polish (follow-ups)
 **Priority:** Low
