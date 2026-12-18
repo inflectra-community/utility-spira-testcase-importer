@@ -33,6 +33,13 @@ import { syncLinkPlan, type CreatedTestSetLinks } from './importer/link-plan.js'
 import { applyFieldRedirects, loadFieldRedirects } from './importer/field-redirects.js';
 import { checkTemplateHealth, describeTemplateProblems } from './spira/template-health.js';
 import { evaluateGapGuard, type GapGuardDecision } from './importer/gap-guard.js';
+import type { SpiraApiClient } from './spira/client.js';
+import { resolveFieldTypeNames, FieldTypeArgError } from './provisioner/field-type-args.js';
+import {
+  runZephyrProvisioning, hasProvisioningWork, provisioningFailures,
+  planLines, resultLines, manualFieldsLines, sharedTemplateRefusalLines,
+  SHARED_REFUSAL_HEADLINE, MANUAL_FIELDS_HEADLINE,
+} from './provisioner/zephyr-provision.js';
 import {
   loadExistingState, planDuplicates, buildKeyToTestCaseId,
   skippedMessage, skippedListLines, skippedTestSetMessage, nothingToDoMessage,
@@ -65,9 +72,99 @@ function printGapGuard(decision: GapGuardDecision): void {
 }
 
 /**
+ * --provision: creates what the template lacks (the same logic as the web UI's
+ * "Apply to Spira now"). Returns an exit code when the run must stop here, or
+ * `applied: true` when Spira changed and the metadata has to be fetched again.
+ * With --dry-run it only prints the plan and writes nothing.
+ */
+async function provisionFromCli(
+  config: ImporterConfig,
+  client: SpiraApiClient,
+  gaps: ZephyrGapAnalysis,
+  metadata: TemplateMetadata,
+  logger: Logger,
+): Promise<{ exitCode?: number; applied?: boolean }> {
+  const GREEN = '\x1b[32m';
+  const YELLOW = '\x1b[33m';
+  const RED = '\x1b[31m';
+  const stop = (headline: string, lines: string[]) => {
+    logger.error(headline);
+    for (const line of lines) logger.error(line);
+    writeBox(process.stderr, RED, headline, lines);
+    return { exitCode: 1 };
+  };
+
+  let fieldTypes;
+  try {
+    fieldTypes = resolveFieldTypeNames(config.fieldTypes ?? {}, gaps.sourceFields.map(s => s.sourceName));
+  } catch (err) {
+    if (err instanceof FieldTypeArgError) return stop('Invalid --field-type', [err.message, 'Nothing was changed and nothing was imported.']);
+    throw err;
+  }
+
+  if (!hasProvisioningWork(gaps, fieldTypes)) {
+    logger.info('--provision: nothing to provision.');
+    process.stdout.write('--provision: nothing to provision. Every field, list value and component the bundle uses is already in the template.\n\n');
+    return {};
+  }
+
+  logger.info(`--provision: ${config.dryRun ? 'planning' : 'provisioning'} the template of product ${config.spira.projectId}...`);
+  let outcome;
+  try {
+    outcome = await runZephyrProvisioning(client, {
+      gaps, metadata, fieldTypes,
+      productId: config.spira.projectId,
+      baseUrl: config.spira.baseUrl,
+      confirmShared: config.confirmShared ?? false,
+      dryRun: config.dryRun,
+    }, logger);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return stop('Provisioning failed', [
+      message,
+      'Spira rejected or did not answer a provisioning request. Nothing was imported.',
+      'What was created before the error stays in Spira; run the command again to continue (existing fields and lists are reused).',
+    ]);
+  }
+
+  switch (outcome.kind) {
+    case 'template-broken':
+      return stop('Provisioning stopped: the template has a broken custom field', [outcome.error]);
+    case 'needs-shared-confirm':
+      return stop(SHARED_REFUSAL_HEADLINE, sharedTemplateRefusalLines(config.spira.projectId, outcome.templateId, outcome.products));
+    case 'dry-run': {
+      const lines = planLines(outcome.plan, outcome.otherProducts, config.confirmShared ?? false);
+      logger.info('--provision --dry-run: ' + lines.join(' | '));
+      writeBox(process.stdout, YELLOW, '--provision (dry run): what would be set up in the template', lines);
+      return {};
+    }
+    case 'applied': {
+      const { result } = outcome;
+      const lines = resultLines(result);
+      logger.info('Provisioning: ' + lines.join(' | '));
+      writeBox(process.stdout, GREEN, `Provisioned the template of product ${config.spira.projectId}`, lines);
+      const failures = provisioningFailures(result);
+      if (failures.length > 0) {
+        return stop('Provisioning failed, nothing was imported', [
+          ...failures,
+          'Nothing is rolled back beyond removing a field Spira stored incorrectly. Fix the cause and run the command again;',
+          'what already exists is reused.',
+        ]);
+      }
+      if (outcome.templateBroken) return stop('Provisioning left a broken custom field', [outcome.templateBroken]);
+      if (result.manualFields.length > 0) {
+        return stop(MANUAL_FIELDS_HEADLINE, manualFieldsLines(result, outcome.adminUrl!));
+      }
+      return { applied: true };
+    }
+  }
+}
+
+/**
  * Runs the Zephyr bundle import pipeline.
  * Returns the process exit code: 0 normally, 1 when a real import is stopped
- * because the template is missing fields/lists/components (see --allow-gaps).
+ * because the template is missing fields/lists/components (see --allow-gaps and
+ * --provision), or when provisioning could not finish.
  */
 export async function runZephyrPipeline(
   config: ImporterConfig,
@@ -103,7 +200,7 @@ export async function runZephyrPipeline(
   // Phase 1b: Retrieve Template Metadata
   logger.info('Phase 1b: Retrieving template metadata...');
   const metadataResult = await fetchAllMetadata(spiraClient, config.spira, spiraClient.getTemplateId(), logger);
-  const metadata: TemplateMetadata = metadataResult.metadata;
+  let metadata: TemplateMetadata = metadataResult.metadata;
   if (metadataResult.failures.length > 0) {
     logger.warn(`Some metadata could not be retrieved: ${metadataResult.failures.map(f => f.field).join(', ')}`);
   }
@@ -154,7 +251,26 @@ export async function runZephyrPipeline(
   // Gap guard. The web UI can create missing fields, list values and components;
   // the CLI cannot, and importing without them drops those values from every
   // test case. Analysed BEFORE resolution, which strips the data it needs.
-  const gaps = analyzeZephyrGaps(bundleResult.testCases, metadata);
+  let gaps = analyzeZephyrGaps(bundleResult.testCases, metadata);
+
+  // --provision: create what is missing, then carry on with fresh metadata so
+  // the new fields, lists and components resolve.
+  if (config.provision) {
+    const provisioned = await provisionFromCli(config, spiraClient, gaps, metadata, logger);
+    if (provisioned.exitCode) {
+      await logger.persist(config.logFile);
+      return provisioned.exitCode;
+    }
+    if (provisioned.applied) {
+      metadata = (await fetchAllMetadata(spiraClient, config.spira, spiraClient.getTemplateId(), logger)).metadata;
+      const again = applyFieldRedirects(bundleResult.testCases, loadFieldRedirects(config.spira.projectId), metadata);
+      for (const m of again.missing) {
+        logger.warn(`"${m.source}" was set to go to replacement field "${m.target}", which isn't in Spira yet — using normal matching for now.`);
+      }
+      gaps = analyzeZephyrGaps(bundleResult.testCases, metadata);
+    }
+  }
+
   const guard = evaluateGapGuard({
     gaps,
     dryRun: config.dryRun,

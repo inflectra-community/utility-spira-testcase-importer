@@ -16,6 +16,10 @@ import { createStrategy, getSupportedArtifactTypes } from './strategies/index.js
 
 const program = new Command();
 
+function collectOption(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
+
 program
   .name('spira-import')
   .description('LLM-assisted artifact importer for Spira (test cases, requirements, and more)')
@@ -31,6 +35,9 @@ program
   .option('--region <region>', 'AWS region for Bedrock provider (env: AWS_REGION)')
   .option('--dry-run', 'Validate and transform without importing to Spira', false)
   .option('--allow-gaps', 'Zephyr: import even if the template is missing custom fields, list values or components (those values are left out)', false)
+  .option('--provision', 'Zephyr: create the missing custom fields, lists, list values and components in Spira before importing (with --dry-run: show the plan only)', false)
+  .option('--field-type <spec>', 'Zephyr, with --provision: type for a field, "<Zephyr field name>=<text|select|multiselect|auto>" (repeatable; default auto)', collectOption, [])
+  .option('--confirm-shared', 'Zephyr, with --provision: allow changing a template that other products also use', false)
   .option('--log-file <path>', 'Custom log file output path')
   .option('--sheet <name>', 'Worksheet name to use (skips interactive selection)')
   .option('--root-folder <name>', 'Root folder for imported test cases (env: ROOT_FOLDER)')
@@ -54,6 +61,9 @@ program
         logFile: options.logFile,
         rootFolder: options.rootFolder,
         allowGaps: options.allowGaps,
+        provision: options.provision,
+        fieldType: options.fieldType,
+        confirmShared: options.confirmShared,
       };
 
       const config = loadConfig(cliArgs);

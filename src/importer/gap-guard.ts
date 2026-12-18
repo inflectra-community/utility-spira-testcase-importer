@@ -1,8 +1,8 @@
 /**
  * CLI gap guard (Zephyr)
  *
- * The web UI can create missing custom fields, list values and components
- * ("Apply to Spira now"). The CLI cannot. Importing into a template that lacks
+ * Missing custom fields, list values and components can be created from the CLI
+ * with --provision, or in the web UI ("Apply to Spira now"). Importing into a template that lacks
  * them silently drops those values from every test case, so a real CLI import
  * stops when it finds such gaps, unless the user passes --allow-gaps.
  *
@@ -88,7 +88,10 @@ export function evaluateGapGuard(input: GapGuardInput): GapGuardDecision {
   }
 
   const webSteps = [
-    'The CLI cannot create fields, lists or components. That is only available in the web UI:',
+    'To create them from the CLI, run the same command again with --provision.',
+    '  (Select / Multi-select fields still need an admin to create the field in Spira; the CLI',
+    '  prepares their lists and tells you exactly what to create.)',
+    'The web UI can do it too, and also has the Import-as dropdowns and priority/status mapping:',
     '  1. Run: npm start',
     `  2. Open ${WEB_UI_URL}`,
     "  3. Parse the same bundle, then click 'Apply to Spira now'",
@@ -130,7 +133,7 @@ export function evaluateGapGuard(input: GapGuardInput): GapGuardDecision {
       ...missing,
       'Nothing was imported. Going ahead would leave those values out of every test case.',
       ...webSteps,
-      'Then run this import again. To import anyway without those values, add --allow-gaps.',
+      'To import anyway without those values, add --allow-gaps.',
     ],
     info,
   };

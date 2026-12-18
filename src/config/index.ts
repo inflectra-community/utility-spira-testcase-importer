@@ -11,6 +11,7 @@ import {
   type ImporterConfig,
   type LLMConfig,
 } from '../types/config.js';
+import { parseFieldTypeArgs, FieldTypeArgError } from '../provisioner/field-type-args.js';
 
 /**
  * CLI arguments as parsed by Commander.js.
@@ -31,6 +32,12 @@ export interface CliArgs {
   rootFolder?: string;
   /** Zephyr CLI: continue even when the template is missing fields/lists/components. */
   allowGaps?: boolean;
+  /** Zephyr CLI: create missing fields/lists/values/components in Spira before importing. */
+  provision?: boolean;
+  /** Zephyr CLI: raw --field-type values, Name=type. */
+  fieldType?: string[];
+  /** Zephyr CLI: allow provisioning a template other products also use. */
+  confirmShared?: boolean;
 }
 
 /**
@@ -48,6 +55,16 @@ export interface CliArgs {
  * - SOURCE_PATH (fallback: SOURCE_FILE) → sourceFile
  */
 export function loadConfig(cliArgs: CliArgs): ImporterConfig {
+  let fieldTypes;
+  try {
+    fieldTypes = cliArgs.fieldType?.length ? parseFieldTypeArgs(cliArgs.fieldType) : undefined;
+  } catch (err) {
+    if (err instanceof FieldTypeArgError) throw new ConfigValidationError(err.message);
+    throw err;
+  }
+  if (!cliArgs.provision && (fieldTypes || cliArgs.confirmShared)) {
+    throw new ConfigValidationError('--field-type and --confirm-shared only apply together with --provision.');
+  }
   const spira: Record<string, unknown> = {
     baseUrl: cliArgs.spiraUrl ?? process.env.SPIRA_URL,
     username: cliArgs.username ?? process.env.SPIRA_USERNAME,
@@ -70,6 +87,9 @@ export function loadConfig(cliArgs: CliArgs): ImporterConfig {
     logFile: cliArgs.logFile,
     rootFolder: cliArgs.rootFolder ?? (process.env.ROOT_FOLDER || undefined),
     allowGaps: cliArgs.allowGaps ?? false,
+    provision: cliArgs.provision ?? false,
+    fieldTypes,
+    confirmShared: cliArgs.confirmShared ?? false,
   };
 
   // Validate with Zod schemas

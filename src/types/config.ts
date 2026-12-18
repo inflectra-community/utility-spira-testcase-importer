@@ -31,6 +31,12 @@ export const ImporterConfigSchema = z.object({
   rootFolder: z.string().optional(),
   /** Zephyr CLI: import even when the template lacks fields/lists/components (values are dropped with warnings). */
   allowGaps: z.boolean().optional(),
+  /** Zephyr CLI: create the missing fields/lists/values/components in Spira before importing. */
+  provision: z.boolean().optional(),
+  /** Zephyr CLI: per-field type choice (source field name -> mode), from --field-type. */
+  fieldTypes: z.record(z.string(), z.enum(['auto', 'text', 'list', 'multilist'])).optional(),
+  /** Zephyr CLI: allow provisioning a template other products also use. */
+  confirmShared: z.boolean().optional(),
 });
 
 // --- TypeScript Interfaces (inferred from schemas) ---

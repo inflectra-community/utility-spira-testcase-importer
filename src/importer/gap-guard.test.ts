@@ -1,4 +1,4 @@
-﻿import { describe, it, expect } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { evaluateGapGuard } from './gap-guard.js';
 import type { ZephyrGapAnalysis } from '../pipeline-zephyr.js';
 
@@ -30,6 +30,8 @@ describe('evaluateGapGuard', () => {
     expect(text).toContain('2 distinct values');
     expect(text).toContain('Country: 2 missing values');
     expect(text).toContain('FI, MM');
+    expect(text).toContain('--provision');
+    expect(text).toContain('Import-as dropdowns and priority/status mapping');
     expect(text).toContain('npm start');
     expect(text).toContain('http://localhost:4321');
     expect(text).toContain("'Apply to Spira now'");
