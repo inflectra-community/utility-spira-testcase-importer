@@ -23,6 +23,7 @@
 - **API rate limiting / backoff** for large exports.
 - **Priority/status choice in the CLI** (the web UI has it; the CLI leaves unmatched values blank).
 - **CLI: Select / Multi-select field creation.** Still manual because Spira's API doesn't store the list binding. Revisit if a Spira release fixes it.
+- **Web UI is slow on very large bundles** (reported by a customer, who uses the CLI instead). Not yet investigated. First find out which step is slow (parse, plan page, or the import stream) and how many test cases are involved; likely suspects are rendering every test case row in the plan page and the amount of data sent in the parse response.
 
 ### A. Web UI polish (follow-ups)
 **Priority:** Low
