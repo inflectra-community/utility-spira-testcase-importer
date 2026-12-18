@@ -53,12 +53,11 @@ import {
   resolveNewFieldType,
   type FieldMode,
 } from '../provisioner/index.js';
-import { applyProvisioning } from '../provisioner/apply.js';
+import { runZephyrProvisioning, hasProvisioningWork } from '../provisioner/zephyr-provision.js';
 import { checkTemplateHealth, describeTemplateProblems } from '../spira/template-health.js';
 import {
   applyFieldRedirects,
   loadFieldRedirects,
-  saveFieldRedirects,
   replacementFieldName,
 } from '../importer/field-redirects.js';
 import {
@@ -122,18 +121,6 @@ function spiraConfigFromSettings(s: AppSettings): SpiraConfig {
     apiKey: s.spira.apiKey,
     projectId: s.spira.projectId,
   };
-}
-
-/** Spira ArtifactTypeId for Test Cases (used in admin deep links). */
-const ARTIFACT_TYPE_TEST_CASE = 2;
-
-/**
- * Builds a deep link to the Spira template's Test Case custom-properties admin
- * page, e.g. https://host/pt/23/Administration/CustomProperties.aspx?artifactTypeId=2
- * ("pt" = Product Template; the number is the Template ID).
- */
-function customPropertyAdminUrl(baseUrl: string, templateId: number): string {
-  return `${baseUrl.replace(/\/+$/, '')}/pt/${templateId}/Administration/CustomProperties.aspx?artifactTypeId=${ARTIFACT_TYPE_TEST_CASE}`;
 }
 
 /**
@@ -952,13 +939,7 @@ export function createServer(port = Number(process.env.WEB_PORT ?? 4321)) {
       /** The user has confirmed changing a template other products also use. */
       confirmShared?: boolean;
     };
-    const typeOfId = (id: number) => (id === 1 ? 'text' : id === 6 ? 'list' : id === 7 ? 'multilist' : undefined);
-    const typeChanges = gaps.sourceFields.filter(sf => {
-      const mode = fieldTypes?.[sf.sourceName];
-      return sf.spira && !sf.redirected && mode && mode !== 'auto' && mode !== typeOfId(sf.spira.typeId);
-    });
-    if (gaps.newProperties.length === 0 && gaps.missingListValues.length === 0 &&
-        gaps.missingComponents.length === 0 && typeChanges.length === 0) {
+    if (!hasProvisioningWork(gaps, fieldTypes)) {
       res.json({ ok: true, empty: true, message: 'Nothing to apply — every field and value is already in the template.' });
       return;
     }
@@ -968,45 +949,26 @@ export function createServer(port = Number(process.env.WEB_PORT ?? 4321)) {
       const client = createSpiraClient(spiraConfigFromSettings(s), logger);
       await client.authenticate();
 
-      // Don't build on a template that's already broken.
-      const before = await checkTemplateHealth(client);
-      if (before.length > 0) {
-        res.status(409).json({ ok: false, error: describeTemplateProblems(before, client.getTemplateId()) });
+      const outcome = await runZephyrProvisioning(client, {
+        gaps, metadata: session.metadata, productId: s.spira.projectId, baseUrl: s.spira.baseUrl,
+        multiSelect, fieldTypes, confirmShared,
+      }, logger);
+      if (outcome.kind === 'template-broken') {
+        res.status(409).json({ ok: false, error: outcome.error });
         return;
       }
-
-      // Fields and lists belong to the TEMPLATE, not the product. If other
-      // products share it, every change lands on them too — ask first.
-      const others = (await client.getProductsUsingTemplate()).filter(p => p.productId !== s.spira.projectId);
-      if (others.length > 0 && !confirmShared) {
+      if (outcome.kind === 'needs-shared-confirm') {
         res.status(409).json({
           ok: false,
           needsSharedConfirm: true,
-          templateId: client.getTemplateId(),
-          products: others,
-          error: `This product's template (#${client.getTemplateId()}) is also used by ${others.length} other product(s). ` +
-            'Fields and lists created here will appear in all of them.',
+          templateId: outcome.templateId,
+          products: outcome.products,
+          error: outcome.error,
         });
         return;
       }
-
-      const result = await applyProvisioning(client, { gaps, metadata: session.metadata, multiSelect, fieldTypes }, logger);
-
-      // Remember which source fields now go to replacement fields.
-      if (Object.keys(result.redirects).length > 0) {
-        saveFieldRedirects(s.spira.projectId, { ...loadFieldRedirects(s.spira.projectId), ...result.redirects });
-      }
-
-      // Re-check: if Spira stored a field we just created incorrectly, say so now,
-      // before anyone imports into it.
-      const after = await checkTemplateHealth(client);
-      const templateBroken = after.length > 0 ? describeTemplateProblems(after, client.getTemplateId()) : undefined;
-
-      // When fields need a manual single→multi conversion, hand back a deep link
-      // to the Spira template's Test Case custom-properties admin page.
-      const adminUrl = result.manualConversions.length || result.manualFields.length || templateBroken
-        ? customPropertyAdminUrl(s.spira.baseUrl, client.getTemplateId())
-        : undefined;
+      if (outcome.kind !== 'applied') throw new Error('Unexpected provisioning outcome.');
+      const { result, adminUrl, templateBroken } = outcome;
       res.json({ ok: true, empty: false, result, adminUrl, templateBroken });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });

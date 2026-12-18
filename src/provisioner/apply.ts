@@ -72,6 +72,8 @@ export interface ProvisionApplyResult {
   propertiesCreated: Array<{ name: string; type: string; values?: string[] }>;
   /** Select / Multi-select fields to create by hand; their lists are ready. */
   manualFields: ManualFieldStep[];
+  /** Lists set up for new list fields: created by this run, or an existing list reused. */
+  listsPrepared: Array<{ name: string; id: number; created: boolean }>;
   /** Components created in the project's Components field. */
   componentsCreated: string[];
   /**
@@ -138,6 +140,7 @@ export async function applyProvisioning(
     valuesAdded: [],
     propertiesCreated: [],
     manualFields: [],
+    listsPrepared: [],
     componentsCreated: [],
     manualConversions: [],
     replacementFields: [],
@@ -156,6 +159,7 @@ export async function applyProvisioning(
     lists ??= await client.getCustomLists();
     const existing = lists.find(l => sameName(l.name, name));
     if (existing) {
+      result.listsPrepared.push({ name: existing.name, id: existing.customListId, created: false });
       const have = listValuesOf(await client.getCustomListValues(existing.customListId));
       const missing = values.filter(v => !matchListValue(v, have, x => x.name, x => x.active));
       if (missing.length) {
@@ -167,6 +171,7 @@ export async function applyProvisioning(
     }
     const created = await client.createCustomList(name, values);
     lists.push({ customListId: created.customListId, name });
+    result.listsPrepared.push({ name, id: created.customListId, created: true });
     logger.info(`Created custom list "${name}" with ${values.length} value(s).`);
     return created.customListId;
   };
