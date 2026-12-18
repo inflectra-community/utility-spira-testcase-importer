@@ -12,12 +12,13 @@
 - **Priority/status choice** — unmatched Zephyr values (e.g. "Must Have") get a dropdown of template values or "Leave blank" in the web UI.
 - **Web UI (Zephyr + Excel)** — Express server (`src/web/`) + single-page front end for settings, source selection/upload, plan review, and live (SSE) import progress. Both import paths work: Zephyr bundles (plan review + ordered Test Set) and Excel (worksheet selection → mapping review with editable value dropdowns and LLM feedback → validation plan). The Excel mapping stage is shared with the CLI via `src/core/excel-mapping.ts`.
 
+- **Duplicate detection on re-import (Zephyr)** — before importing, the product's test cases are read and any `[Source: KEY]` already present is skipped. Test Sets with an existing name are skipped; members of new Test Sets link to the existing test case. CLI and web UI; a dry run reports the counts. Excel imports are not covered (no source tag).
+- **CLI gap guard (Zephyr)** — a real CLI import stops when the template lacks fields, list values or components the web UI could provision, and points to the web UI. `--allow-gaps` overrides; `--dry-run` only warns.
 ## Planned Features (Next Iterations)
 
 ### 0. Zephyr import follow-ups
-**Priority:** High (first is a real risk)
+**Priority:** Medium
 
-- **Duplicate detection on re-import.** Importing the same bundle into the same product twice creates a second copy of every test case and Test Set. Check for an existing `[Source: KEY]` before creating, and warn or skip.
 - **API rate limiting / backoff** for large exports.
 - **Priority/status choice in the CLI** (the web UI has it; the CLI leaves unmatched values blank).
 

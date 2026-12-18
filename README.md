@@ -110,15 +110,19 @@ The tool auto-detects the source format based on what you point it at:
 
 #### Zephyr Scale Bundle (directory) — Direct Structural Mapping
 
+> **Web UI vs CLI.** Provisioning ("Apply to Spira now"), the **Import as** field-type choices, the priority/status dropdowns and the link-plan screen are **web UI features**. The CLI only imports. It **stops** when the template is missing custom fields, list values or components the bundle uses (add `--allow-gaps` to import anyway, leaving those values out), and it **skips test cases that already exist** in the product.
+
 1. Authenticates against your Spira instance
 2. Fetches template metadata and **refuses to continue if the template has a broken custom field** (see [Template health](#template-health))
 3. Parses the bundle's test cases and test cycles
-4. Resolves Zephyr values (priority, status, component, custom fields) to Spira IDs
-5. Validates and shows a summary for approval
-6. Imports test cases, test steps, and folders
-7. Uploads inline image attachments
-8. Creates one **Test Set** per test cycle, with members in their original execution order
-9. Links Test Set members that belong to another project once that project has been imported (see [Link plan](#link-plan))
+4. **CLI: checks the template for missing fields, list values and components** and stops if there are any (unless `--allow-gaps`). Priority/status mismatches never stop the import; they are reported and left blank
+5. Resolves Zephyr values (priority, status, component, custom fields) to Spira IDs
+6. Reads the product's existing test cases and test sets and **skips the ones already imported** (matched by the `[Source: KEY]` tag)
+7. Validates and shows a summary for approval
+8. Imports test cases, test steps, and folders
+9. Uploads inline image attachments
+10. Creates one **Test Set** per test cycle (unless one with the same name exists), with members in their original execution order. Members skipped as duplicates are linked to the existing test case
+11. Links Test Set members that belong to another project once that project has been imported (see [Link plan](#link-plan))
 
 No heuristics or LLM needed — the Zephyr JSON is already structured.
 
@@ -174,7 +178,8 @@ A test cycle can include test cases from another project (e.g. project B's cycle
 
 ##### Known limitations
 
-- **Re-importing the same bundle into the same product creates duplicates.** There is no duplicate check yet.
+- **Duplicate detection matches on the `[Source: KEY]` tag** the importer writes into each test case description. Test cases created without that tag, or whose description was edited so the tag is gone, are not detected and are imported again. Test Sets are matched by name only. Excel imports have no tag and are never checked.
+- The CLI cannot provision or choose field types. Use the web UI, or `--allow-gaps` to import without the missing values.
 - The CLI has no priority/status dropdown (unmatched values are left blank).
 - No API rate limiting; very large exports may need to be split.
 
@@ -194,8 +199,11 @@ All options can be set via environment variables (see above) or CLI flags:
 | `--region` | `AWS_REGION` | AWS region (Bedrock only) |
 | `--sheet` | — | Worksheet name (skips selection prompt) |
 | `--root-folder` | `ROOT_FOLDER` | Root folder path for all imported items |
-| `--dry-run` | — | Validate without importing |
+| `--dry-run` | — | Validate without importing. For Zephyr it also reports what is missing from the template and how many test cases would be skipped as already imported |
+| `--allow-gaps` | — | Zephyr only. Import even when the template lacks custom fields, list values or components (those values are left out). Without it the CLI stops before importing and points you to the web UI, which is the only place that can provision them |
 | `--artifact-type` | — | `test-case` (default), future: `requirement` |
+
+> Provisioning, **Import as**, priority/status dropdowns and the link-plan UI are web UI only. The CLI imports only.
 
 > LLM settings (`--provider`, `--model`, `--region`, `--llm-api-key`) are only required for Excel imports. Zephyr bundle imports skip the LLM entirely.
 
